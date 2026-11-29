@@ -7,22 +7,21 @@
 
 use rclrs::*;
 use ros_env::builtin_interfaces::msg::Time as TimeMsg;
-use ros_env::geometry_msgs::msg::{
-    Quaternion as QuaternionMsg, Transform as TransformMsg, TransformStamped, Vector3,
-};
+use ros_env::geometry_msgs::msg::TransformStamped;
 use ros_env::nav_msgs::msg::Odometry;
 use ros_env::std_msgs::msg::Header;
 use ros_env::tf2_msgs::msg::TFMessage;
 use std::time::Duration;
 
 use super::bridge;
+use super::convert::{duration_nsec, stamp_of};
 use super::geometry::{Pose2D, Transform};
 use super::parameters::Config;
-use super::tf::{InvalidTransform, QUATERNION_NORM_TOLERANCE, TfBuffer};
+use super::tf::{InvalidTransform, TfBuffer};
 
-/// The C++ throttles every "waiting for ..." line at 5 s; matched so the log reads the same.
-const WAIT_LOG_THROTTLE: Duration = Duration::from_secs(5);
-const SAMPLE_LOG_THROTTLE: Duration = Duration::from_secs(5);
+/// Every throttled line, at the 5 s the C++ throttles its "waiting for ..." lines at. The
+/// throttle is per call site, so one period does not make two lines share a budget.
+const LOG_THROTTLE: Duration = Duration::from_secs(5);
 
 /// Everything the node holds: the latest LIO and IMU samples, the TF tree, the cached lidar
 /// extrinsic, one "has localized yet" flag, and the handles needed to publish.
@@ -94,9 +93,9 @@ impl LioBridgeData {
     /// then rejects on every consumer with a far less helpful message. Dropping it leaves the
     /// previous pose in place, the same policy the TF buffer applies to a malformed transform.
     pub fn accept_lio(&mut self, frame_id: &str, pose: Transform, linear: [f64; 2]) {
-        if !pose.is_finite() || (pose.rotation.norm() - 1.0).abs() > QUATERNION_NORM_TOLERANCE {
+        if pose.check_rigid().is_err() {
             log_warn!(
-                self.logger.throttle(SAMPLE_LOG_THROTTLE),
+                self.logger.throttle(LOG_THROTTLE),
                 "[LioBridge] Ignoring a pointlio/lio_odom pose that is not a finite rigid \
                  transform; holding the previous one"
             );
@@ -141,7 +140,7 @@ impl LioBridgeData {
 
     fn warn_invalid_transform(&self, parent: &str, child: &str, reason: InvalidTransform) {
         log_warn!(
-            self.logger.throttle(SAMPLE_LOG_THROTTLE),
+            self.logger.throttle(LOG_THROTTLE),
             "[LioBridge] Ignoring TF '{parent}' -> '{child}': {reason}"
         );
     }
@@ -158,7 +157,7 @@ impl LioBridgeData {
     pub fn on_timer(&mut self) {
         let Some(lio_pose) = self.lio_pose else {
             log_info!(
-                self.logger.throttle(WAIT_LOG_THROTTLE),
+                self.logger.throttle(LOG_THROTTLE),
                 "[LioBridge] waiting for pointlio/lio_odom (LIO initializing?)"
             );
             return;
@@ -193,7 +192,7 @@ impl LioBridgeData {
         // constant 0 that reads as a robot standing still.
         if !self.imu_seen {
             log_warn!(
-                self.logger.throttle(WAIT_LOG_THROTTLE),
+                self.logger.throttle(LOG_THROTTLE),
                 "[LioBridge] no sample on imu_topic '{}' yet: the odom topic's angular.z is 0 \
                  until one arrives (is that this robot model's IMU topic, and is it published?)",
                 self.config.imu_topic,
@@ -208,7 +207,7 @@ impl LioBridgeData {
             Ok(t) => t,
             Err(e) => {
                 log_info!(
-                    self.logger.throttle(WAIT_LOG_THROTTLE),
+                    self.logger.throttle(LOG_THROTTLE),
                     "[LioBridge] waiting for TF (relocalized yet?): {e}"
                 );
                 return;
@@ -259,7 +258,7 @@ impl LioBridgeData {
             }
             Err(e) => {
                 log_info!(
-                    self.logger.throttle(WAIT_LOG_THROTTLE),
+                    self.logger.throttle(LOG_THROTTLE),
                     "[LioBridge] waiting for {} -> {}: {e}",
                     self.config.base_frame,
                     self.config.lidar_frame,
@@ -280,19 +279,12 @@ impl LioBridgeData {
                     frame_id: frame_id.to_owned(),
                 },
                 child_frame_id: child_frame_id.to_owned(),
-                transform: TransformMsg {
-                    translation: Vector3 {
-                        x: pose.x,
-                        y: pose.y,
-                        z: 0.0,
-                    },
-                    rotation: yaw_quaternion_msg(pose.yaw),
-                },
+                transform: pose.into(),
             }],
         };
         if let Err(e) = self.tf_publisher.publish(msg) {
             log_error!(
-                self.logger.throttle(SAMPLE_LOG_THROTTLE),
+                self.logger.throttle(LOG_THROTTLE),
                 "[LioBridge] publish /tf {frame_id} -> {child_frame_id} failed: {e}"
             );
         }
@@ -314,89 +306,16 @@ impl LioBridgeData {
             child_frame_id: self.config.base_frame.clone(),
             ..Default::default()
         };
-        odom.pose.pose.position.x = pose.x;
-        odom.pose.pose.position.y = pose.y;
-        odom.pose.pose.orientation = yaw_quaternion_msg(pose.yaw);
+        odom.pose.pose = pose.into();
         odom.twist.twist.linear.x = self.lio_linear[0];
         odom.twist.twist.linear.y = self.lio_linear[1];
         odom.twist.twist.angular.z = self.yaw_rate;
 
         if let Err(e) = self.odom_publisher.publish(odom) {
             log_error!(
-                self.logger.throttle(SAMPLE_LOG_THROTTLE),
+                self.logger.throttle(LOG_THROTTLE),
                 "[LioBridge] publish odom failed: {e}"
             );
         }
-    }
-}
-
-/// `(0, 0, sin(yaw/2), cos(yaw/2))`, as the C++ `make_tf()` writes it: a planar rotation and
-/// nothing else, so z / roll / pitch are zero by construction.
-fn yaw_quaternion_msg(yaw: f64) -> QuaternionMsg {
-    let (sin, cos) = (yaw / 2.0).sin_cos();
-    QuaternionMsg {
-        x: 0.0,
-        y: 0.0,
-        z: sin,
-        w: cos,
-    }
-}
-
-/// `builtin_interfaces/Time` from a nanosecond count, built by hand because the `ros-env` the
-/// node's messages come from (0.2) is not the one rclrs's `Time::to_ros_msg` returns (0.3).
-///
-/// Euclidean division so a (pathological) negative count still yields a `nanosec` in range.
-fn stamp_of(nsec: i64) -> TimeMsg {
-    TimeMsg {
-        sec: i32::try_from(nsec.div_euclid(1_000_000_000)).unwrap_or(i32::MAX),
-        nanosec: u32::try_from(nsec.rem_euclid(1_000_000_000)).unwrap_or(0),
-    }
-}
-
-/// A `Duration` as the `i64` nanoseconds `Time::nsec` counts in. Saturates instead of panicking
-/// on a value a `Time` could not hold; the parameter clamp keeps it far from that anyway.
-fn duration_nsec(d: Duration) -> i64 {
-    i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_stamp_splits_into_seconds_and_nanoseconds() {
-        let stamp = stamp_of(1_700_000_000_123_456_789);
-        assert_eq!(stamp.sec, 1_700_000_000);
-        assert_eq!(stamp.nanosec, 123_456_789);
-    }
-
-    #[test]
-    fn a_zero_clock_is_a_zero_stamp() {
-        let stamp = stamp_of(0);
-        assert_eq!((stamp.sec, stamp.nanosec), (0, 0));
-    }
-
-    /// A clock that has gone backwards past the epoch still produces a nanosec field in range,
-    /// which is what a consumer validates.
-    #[test]
-    fn a_negative_count_keeps_nanosec_in_range() {
-        let stamp = stamp_of(-1);
-        assert_eq!(stamp.sec, -1);
-        assert_eq!(stamp.nanosec, 999_999_999);
-    }
-
-    #[test]
-    fn the_tolerance_is_added_in_nanoseconds() {
-        assert_eq!(duration_nsec(Duration::from_millis(100)), 100_000_000);
-        assert_eq!(duration_nsec(Duration::ZERO), 0);
-    }
-
-    #[test]
-    fn the_broadcast_quaternion_is_a_pure_yaw() {
-        let q = yaw_quaternion_msg(std::f64::consts::PI);
-        assert_eq!(q.x, 0.0);
-        assert_eq!(q.y, 0.0);
-        assert!((q.z - 1.0).abs() < 1e-12);
-        assert!(q.w.abs() < 1e-12);
     }
 }

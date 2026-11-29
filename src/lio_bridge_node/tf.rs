@@ -32,16 +32,12 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use super::geometry::Transform;
+use super::geometry::{NotRigid, Transform};
 
 /// How far up the tree a walk may go before the tree is declared malformed. TF is a tree, so a
 /// real chain is a handful of links; only a publisher that made a frame its own ancestor can
 /// exceed this, and without the bound that walk would not terminate.
 const MAX_CHAIN_DEPTH: usize = 100;
-
-/// How far a quaternion's norm may stray from 1 before the transform is rejected. Same tolerance
-/// tf2's `assertQuaternionValid` uses.
-pub const QUATERNION_NORM_TOLERANCE: f64 = 1e-6;
 
 /// Why a transform was not stored. The caller logs it; the buffer keeps its previous value for
 /// that frame, the same way tf2's `setTransform` returns false and changes nothing.
@@ -56,6 +52,15 @@ pub enum InvalidTransform {
     /// The rotation is not a unit quaternion — including the all-zero one a default-constructed
     /// `geometry_msgs/Quaternion` carries, which is the common way this fires.
     NotUnitQuaternion,
+}
+
+impl From<NotRigid> for InvalidTransform {
+    fn from(reason: NotRigid) -> Self {
+        match reason {
+            NotRigid::NonFinite => Self::NonFinite,
+            NotRigid::NotUnitQuaternion => Self::NotUnitQuaternion,
+        }
+    }
 }
 
 impl fmt::Display for InvalidTransform {
@@ -127,12 +132,7 @@ impl TfBuffer {
         if parent == child {
             return Err(InvalidTransform::SelfParent);
         }
-        if !transform.is_finite() {
-            return Err(InvalidTransform::NonFinite);
-        }
-        if (transform.rotation.norm() - 1.0).abs() > QUATERNION_NORM_TOLERANCE {
-            return Err(InvalidTransform::NotUnitQuaternion);
-        }
+        transform.check_rigid()?;
 
         self.links.insert(
             child.to_owned(),
@@ -203,6 +203,7 @@ impl TfBuffer {
 mod tests {
     use super::*;
     use crate::lio_bridge_node::geometry::Quaternion;
+    use crate::lio_bridge_node::test_util::assert_close;
     use std::f64::consts::FRAC_PI_2;
 
     fn transform(translation: [f64; 3], yaw: f64) -> Transform {
@@ -210,13 +211,6 @@ mod tests {
             translation,
             rotation: Quaternion::from_yaw(yaw),
         }
-    }
-
-    fn assert_close(actual: f64, expected: f64) {
-        assert!(
-            (actual - expected).abs() < 1e-9,
-            "expected {expected}, got {actual}"
-        );
     }
 
     fn assert_planar_close(actual: Transform, x: f64, y: f64, z: f64, yaw: f64) {

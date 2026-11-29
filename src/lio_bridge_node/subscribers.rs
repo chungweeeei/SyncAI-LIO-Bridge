@@ -14,12 +14,12 @@
 //! `ros2 topic info /<robot_id>/<topic> --verbose` rather than by reading the code.
 
 use rclrs::*;
-use ros_env::geometry_msgs::msg::{Pose, Quaternion as QuaternionMsg, Vector3};
 use ros_env::nav_msgs::msg::Odometry;
 use ros_env::sensor_msgs::msg::Imu;
 use ros_env::tf2_msgs::msg::TFMessage;
 
-use super::geometry::{Quaternion, Transform};
+use super::convert::strip_leading_slash;
+use super::geometry::Transform;
 use super::state::LioBridgeData;
 
 /// tf2's own listener QoS: depth 100 and reliable, with `/tf_static` additionally transient-local
@@ -45,7 +45,7 @@ impl Subscriptions {
                 |data: &mut LioBridgeData, msg: Odometry| {
                     data.accept_lio(
                         strip_leading_slash(&msg.header.frame_id),
-                        pose_to_transform(&msg.pose.pose),
+                        Transform::from(&msg.pose.pose),
                         [msg.twist.twist.linear.x, msg.twist.twist.linear.y],
                     );
                 },
@@ -85,88 +85,7 @@ fn accept_tf_message(data: &mut LioBridgeData, msg: TFMessage) {
         data.accept_transform(
             strip_leading_slash(&stamped.header.frame_id),
             strip_leading_slash(&stamped.child_frame_id),
-            to_transform(&stamped.transform.translation, &stamped.transform.rotation),
+            Transform::from(&stamped.transform),
         );
-    }
-}
-
-/// `geometry_msgs` translation + rotation -> rigid transform (the C++ `to_transform()`).
-fn to_transform(translation: &Vector3, rotation: &QuaternionMsg) -> Transform {
-    Transform {
-        translation: [translation.x, translation.y, translation.z],
-        rotation: Quaternion {
-            x: rotation.x,
-            y: rotation.y,
-            z: rotation.z,
-            w: rotation.w,
-        },
-    }
-}
-
-/// `geometry_msgs/Pose` -> rigid transform (the C++ `pose_to_transform()`).
-fn pose_to_transform(pose: &Pose) -> Transform {
-    Transform {
-        translation: [pose.position.x, pose.position.y, pose.position.z],
-        rotation: Quaternion {
-            x: pose.orientation.x,
-            y: pose.orientation.y,
-            z: pose.orientation.z,
-            w: pose.orientation.w,
-        },
-    }
-}
-
-/// ROS 2 frame ids carry no leading slash, but a bridged or hand-written ROS 1 publisher still
-/// emits one. tf2 strips it for the same reason: otherwise `/map` and `map` are two frames and the
-/// lookup fails with nothing in the log to explain why. Applied to the LIO header frame too, so
-/// that frame and the localizer's child frame compare equal however each was spelled.
-fn strip_leading_slash(frame_id: &str) -> &str {
-    frame_id.strip_prefix('/').unwrap_or(frame_id)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_ros1_style_frame_id_loses_its_slash() {
-        assert_eq!(strip_leading_slash("/map"), "map");
-        assert_eq!(strip_leading_slash("map"), "map");
-        assert_eq!(
-            strip_leading_slash("/robot01/pointlio_odom"),
-            "robot01/pointlio_odom"
-        );
-        assert_eq!(strip_leading_slash(""), "");
-    }
-
-    #[test]
-    fn a_pose_message_becomes_the_same_transform_as_its_fields() {
-        let pose = Pose {
-            position: ros_env::geometry_msgs::msg::Point {
-                x: 1.0,
-                y: 2.0,
-                z: 3.0,
-            },
-            orientation: QuaternionMsg {
-                x: 0.0,
-                y: 0.0,
-                z: 0.5,
-                w: 0.8660254,
-            },
-        };
-        let t = pose_to_transform(&pose);
-        assert_eq!(t.translation, [1.0, 2.0, 3.0]);
-        assert_eq!(t.rotation.z, 0.5);
-        assert_eq!(t.rotation.w, 0.8660254);
-
-        let same = to_transform(
-            &Vector3 {
-                x: 1.0,
-                y: 2.0,
-                z: 3.0,
-            },
-            &pose.orientation,
-        );
-        assert_eq!(same, t);
     }
 }

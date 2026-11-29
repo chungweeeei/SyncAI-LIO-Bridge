@@ -60,14 +60,8 @@ pub fn map_to_odom(map_lio_odom: Transform, chain: OdomChain) -> Pose2D {
 mod tests {
     use super::*;
     use crate::lio_bridge_node::geometry::Quaternion;
+    use crate::lio_bridge_node::test_util::{assert_close, pitch};
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
-
-    fn assert_close(actual: f64, expected: f64) {
-        assert!(
-            (actual - expected).abs() < 1e-9,
-            "expected {expected}, got {actual}"
-        );
-    }
 
     fn assert_pose_close(actual: Pose2D, expected: Pose2D) {
         assert_close(actual.x, expected.x);
@@ -77,15 +71,6 @@ mod tests {
 
     fn planar(x: f64, y: f64, yaw: f64) -> Transform {
         Pose2D { x, y, yaw }.to_transform()
-    }
-
-    fn pitch(angle: f64) -> Quaternion {
-        Quaternion {
-            x: 0.0,
-            y: (angle / 2.0).sin(),
-            z: 0.0,
-            w: (angle / 2.0).cos(),
-        }
     }
 
     /// The robot's actual mount: lidar_top 0.2 m ahead of and 0.5 m above base_link, pitched

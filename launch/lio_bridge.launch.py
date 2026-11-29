@@ -48,37 +48,37 @@ MODEL_KEYS = ("lidar_frame", "imu_topic")
 logger = launch_logging.get_logger("lio_bridge.launch")
 
 
-def read_robot_id(config_path: str) -> str:
+def read_system(config_path: str) -> tuple[str, str]:
+    """[system] robot_id and robot_model of the INI, each with its own fallback.
+
+    robot_id falls back to FALLBACK_ROBOT_ID and robot_model to `g23`, when the
+    key or the whole file is missing.
+    """
     config = configparser.ConfigParser()
-    if not config.read(config_path):
+    found = bool(config.read(config_path))
+
+    robot_id = config.get("system", "robot_id", fallback="").strip()
+    if not found:
         logger.warning(
             f"System config '{config_path}' not found; "
             f"falling back to robot_id '{FALLBACK_ROBOT_ID}'"
         )
-        return FALLBACK_ROBOT_ID
-
-    robot_id = config.get("system", "robot_id", fallback="").strip()
-    if not robot_id:
+        robot_id = FALLBACK_ROBOT_ID
+    elif not robot_id:
         logger.warning(
             f"No [system] robot_id in '{config_path}'; "
             f"falling back to '{FALLBACK_ROBOT_ID}'"
         )
-        return FALLBACK_ROBOT_ID
+        robot_id = FALLBACK_ROBOT_ID
 
-    return robot_id
-
-
-def read_robot_model(config_path: str) -> str:
-    """[system] robot_model of the INI, `g23` when the key (or the file) is missing."""
-    config = configparser.ConfigParser()
-    config.read(config_path)
     model = config.get("system", "robot_model", fallback="").strip().lower()
     if not model:
         logger.warning(
             f"No [system] robot_model in '{config_path}'; reading it as '{DEFAULT_ROBOT_MODEL}'"
         )
-        return DEFAULT_ROBOT_MODEL
-    return model
+        model = DEFAULT_ROBOT_MODEL
+
+    return robot_id, model
 
 
 def model_params(model: str) -> tuple[str, dict]:
@@ -119,8 +119,8 @@ def model_params(model: str) -> tuple[str, dict]:
 
 def launch_setup(context, *args, **kwargs):
     config_path = LaunchConfiguration("system_config").perform(context)
-    robot_id = read_robot_id(config_path)
-    model_file, model = model_params(read_robot_model(config_path))
+    robot_id, robot_model = read_system(config_path)
+    model_file, model = model_params(robot_model)
 
     use_sim_time = LaunchConfiguration("use_sim_time").perform(context) == "true"
 
