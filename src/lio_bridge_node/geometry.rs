@@ -182,10 +182,9 @@ impl Transform {
 /// Planar (x, y, yaw) projection of a rigid transform: `x`/`y` taken directly, `yaw` from the
 /// rotation matrix, and `z`, roll and pitch dropped.
 ///
-/// Every broadcast goes through this so the planar nav stack never sees a tilted frame — which
-/// matters more here than on a wheeled robot, because the quadruped's body pitches and rolls with
-/// every gait cycle and the lidar itself is mounted at a 0.25 rad tilt. A costmap fed a tilted
-/// `base_link` would smear obstacles.
+/// Every broadcast goes through this so the planar half of the nav stack never sees a tilted
+/// frame: the body pitches and rolls with every gait cycle, and the G23's lidar is mounted at a
+/// 0.25 rad tilt. What still needs it is in the README, "Everything is projected to 2D".
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Pose2D {
     pub x: f64,

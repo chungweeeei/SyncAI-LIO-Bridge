@@ -4,8 +4,8 @@
   <name>syncai_lio_bridge</name>
   <version>0.1.0</version>
   <description>
-    Bridges FAST-LIO2 / Point-LIO 3D localization onto the planar TF chain the nav stack
-    expects: consumes map->lio_body (localizer + lio_node) and publishes odom->base_link,
+    Bridges Point-LIO 3D localization onto the planar TF chain the nav stack expects:
+    consumes map->lio_body (syncai_localizer + pointlio_node) and publishes odom->base_link,
     the odom topic, and the AMCL-style map->&lt;robot_id&gt;/odom correction.
   </description>
   <maintainer email="chungweeeei@gmail.com">chungwei</maintainer>

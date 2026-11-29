@@ -7,8 +7,9 @@
 //! tick) — both at the latest available time.
 //!
 //! Nothing here touches ROS types — the subscription converts at the boundary — so the whole
-//! module is unit-testable without a ROS environment or the robot. It is the same buffer
-//! syncai_robot_state carries, minus the pose helper that node needs and this one does not.
+//! module is unit-testable without a ROS environment or the robot. syncai_robot_state has a
+//! buffer of the same design, but the two files are maintained apart and have diverged (its yaw
+//! is `tf2::getYaw`'s): a fix in one is not a fix in the other.
 //!
 //! # What this deliberately does not do
 //!
@@ -82,8 +83,8 @@ impl std::error::Error for InvalidTransform {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LookupError {
     /// Nothing has ever been published about this frame. On this stack it is the normal state
-    /// before `syncai_localizer` has been relocalized (`map` has never been mentioned) and before
-    /// `syncai_bringup` is up (`lidar_top_imu` has never been mentioned).
+    /// until `syncai_localizer` is up (`map` has never been mentioned) and until `syncai_bringup`
+    /// is (neither has the lidar frame).
     UnknownFrame(String),
     /// Both frames are known but sit in trees that do not meet — usually a half-built TF graph.
     NotConnected { target: String, source: String },
@@ -240,7 +241,7 @@ mod tests {
         );
     }
 
-    /// The real chain on this stack after relocalize: the localizer publishes
+    /// The real chain on this stack: the localizer publishes
     /// map -> pointlio_odom, Point-LIO publishes pointlio_odom -> pointlio_body, and this node
     /// asks for map -> pointlio_odom while a sibling asks for map -> base_link.
     #[test]
@@ -333,8 +334,8 @@ mod tests {
         assert_eq!(buffer.lookup("map", "map").unwrap(), Transform::default());
     }
 
-    /// The pre-relocalize state on the 3D stack: pointlio_odom -> pointlio_body is being
-    /// published, map -> pointlio_odom is not, so `map` has never been mentioned.
+    /// Before the localizer is up: pointlio_odom -> pointlio_body is being published,
+    /// map -> pointlio_odom is not, so `map` has never been mentioned.
     #[test]
     fn an_unseen_frame_is_reported_as_unknown() {
         let mut buffer = TfBuffer::default();

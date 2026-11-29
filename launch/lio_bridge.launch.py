@@ -2,7 +2,7 @@
 # From Point-LIO (pointlio/lio_odom + the IMU its body frame is) it publishes
 # the planar odom -> <robot_id>/base_link TF, the <robot_id>/odom Odometry
 # topic, and the map -> <robot_id>/odom correction (replacing AMCL). There is
-# no wheel odometry: the Isaac Sim OmniGraph odom publishers are disabled.
+# no wheel odometry.
 #
 # robot_id is read from the system config INI at launch time and is used as
 # the node namespace and as the TF prefix for the odom chain frames. The map
@@ -164,7 +164,7 @@ def generate_launch_description():
     declare_use_sim_time = DeclareLaunchArgument(
         "use_sim_time",
         default_value="false",
-        description="Use simulation clock (Isaac Sim publishes /clock)",
+        description="Use simulation clock (only against a simulator that publishes /clock)",
     )
 
     return LaunchDescription(

@@ -24,7 +24,7 @@ use super::state::LioBridgeData;
 
 /// tf2's own listener QoS: depth 100 and reliable, with `/tf_static` additionally transient-local
 /// so the static transforms published before this node started are still delivered. Without the
-/// transient-local the `base_link -> lidar_top_imu` extrinsic — published exactly once by
+/// transient-local the `base_link -> lidar_frame` extrinsic — published exactly once by
 /// `robot_state_publisher`, usually long before this node starts — would never arrive.
 const TF_DEPTH: u32 = 100;
 
@@ -39,7 +39,7 @@ impl Subscriptions {
     pub fn create(worker: &Worker<LioBridgeData>, imu_topic: &str) -> Result<Self, RclrsError> {
         Ok(Self {
             // From Point-LIO. Sensor-data QoS (best-effort) on both sensor subscriptions: it is
-            // compatible with either a reliable (lio_node) or a best-effort publisher.
+            // compatible with either a reliable (pointlio_node) or a best-effort publisher.
             _lio: worker.create_subscription(
                 "pointlio/lio_odom".sensor_data_qos(),
                 |data: &mut LioBridgeData, msg: Odometry| {

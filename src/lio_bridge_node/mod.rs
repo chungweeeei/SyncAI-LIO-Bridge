@@ -21,10 +21,9 @@ use subscribers::Subscriptions;
 
 /// LIO odometry provider — the robot's only odometry source.
 ///
-/// Wheel odometry is gone (the Isaac Sim OmniGraph odom publishers are disabled and the real
-/// chassis publishes none): the robot relies solely on Point-LIO lidar-inertial odometry. This
-/// node turns the LIO chain (`map -> lio_odom -> lio_body`) into the planar chain the nav stack
-/// consumes:
+/// There is no wheel odometry (the chassis publishes none): the robot relies solely on Point-LIO
+/// lidar-inertial odometry. This node turns the LIO chain (`map -> lio_odom -> lio_body`) into
+/// the planar chain the nav stack consumes:
 ///
 /// ```text
 /// odom -> base_link   from pointlio/lio_odom, projected to 2D (lio_body is physically an IMU —

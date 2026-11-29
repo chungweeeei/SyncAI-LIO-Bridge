@@ -4,7 +4,7 @@
 //! unit-tested here against hand-computable poses, without a ROS environment or the robot.
 //!
 //! ```text
-//! odom -> base  =  (lio_odom -> lio_body) · (base_link -> lidar_top_imu)⁻¹    then P2D
+//! odom -> base  =  (lio_odom -> lio_body) · (base_link -> lidar_frame)⁻¹      then P2D
 //! map  -> base  =  (map -> lio_odom) · (lio_odom -> base)                      (unprojected)
 //! map  -> odom  =  P2D(map -> base) · P2D(odom -> base)⁻¹
 //! ```
@@ -26,11 +26,10 @@ pub struct OdomChain {
 
 /// `odom -> base_link` from the LIO pose and the lidar mount extrinsic.
 ///
-/// Point-LIO's "body" frame is physically the lidar's built-in IMU, so the static
-/// `base_link -> lidar_top_imu` extrinsic (the lidar mount plus the IMU's offset inside the
-/// lidar, from the URDF) maps it back to the robot base: `lio_odom -> base = lio_odom -> lio_body
-/// · lidar -> base`, where `lidar` is that IMU link. The LIO odom frame is then taken to BE the
-/// odom frame — nothing else publishes one.
+/// Point-LIO's "body" frame is physically an IMU (the one inside the G23's lidar, the M20's body
+/// IMU), so the static `base_link -> lidar_frame` extrinsic from the URDF maps it back to the
+/// robot base: `lio_odom -> base = lio_odom -> lio_body · lidar -> base`, where `lidar` is that
+/// IMU's link. The LIO odom frame is then taken to BE the odom frame — nothing else publishes one.
 #[must_use]
 pub fn odom_to_base(lio_pose: Transform, base_lidar: Transform) -> OdomChain {
     let lio_odom_base = lio_pose.then(base_lidar.inverse());
@@ -75,7 +74,7 @@ mod tests {
         Pose2D { x, y, yaw }.to_transform()
     }
 
-    /// The robot's actual mount: lidar_top 0.2 m ahead of and 0.5 m above base_link, pitched
+    /// A mount like the G23's: the IMU 0.2 m ahead of and 0.5 m above base_link, pitched
     /// 0.25 rad.
     fn lidar_mount() -> Transform {
         Transform {
