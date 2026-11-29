@@ -1,9 +1,8 @@
-//! The worker payload and the publish tick — the C++ node's member state and `timer_cb()`.
+//! The worker payload: the I/O half of the node.
 //!
-//! Everything here runs on the node's single [`Worker`], so the LIO cache, the IMU cache, the TF
-//! buffer and the cached extrinsic need no locking at all — the worker is rclrs's equivalent of an
-//! rclcpp `MutuallyExclusive` callback group and guarantees its callbacks never overlap. The C++
-//! gets the same guarantee from the default single-threaded executor.
+//! [`BridgeState`] (`tick.rs`) holds what the node knows and decides what a tick publishes; this
+//! wraps it with the publishers, the clock and the logger. Everything runs on the node's single
+//! [`Worker`], whose callbacks never overlap, so nothing here is locked.
 
 use rclrs::*;
 use ros_env::builtin_interfaces::msg::Time as TimeMsg;
@@ -13,47 +12,30 @@ use ros_env::std_msgs::msg::Header;
 use ros_env::tf2_msgs::msg::TFMessage;
 use std::time::Duration;
 
-use super::bridge;
 use super::convert::{duration_nsec, stamp_of};
 use super::geometry::{Pose2D, Transform};
 use super::parameters::Config;
-use super::tf::{InvalidTransform, TfBuffer};
+use super::tf::LookupError;
+use super::tick::{BridgeState, Tick};
 
 /// Every throttled line, at the 5 s the C++ throttles its "waiting for ..." lines at. The
 /// throttle is per call site, so one period does not make two lines share a budget.
 const LOG_THROTTLE: Duration = Duration::from_secs(5);
 
-/// Everything the node holds: the latest LIO and IMU samples, the TF tree, the cached lidar
-/// extrinsic, one "has localized yet" flag, and the handles needed to publish.
 pub struct LioBridgeData {
-    config: Config,
+    state: BridgeState,
+    /// Only named in the WARN while no IMU sample has arrived; the subscription is made on it
+    /// in `subscribers.rs`.
+    imu_topic: String,
+    /// See [`Config::transform_tolerance`].
+    transform_tolerance: Duration,
     odom_publisher: Publisher<Odometry>,
     /// The `tf2_ros::TransformBroadcaster` of this port: a plain publisher on `/tf`.
     tf_publisher: Publisher<TFMessage>,
     clock: Clock,
     logger: Logger,
-
-    tf: TfBuffer,
-
-    /// `lio_odom -> lio_body`, from `pointlio/lio_odom`. `None` until the first message.
-    lio_pose: Option<Transform>,
-    /// The LIO odom frame, from the message header rather than a parameter: Point-LIO's
-    /// `world_frame` is configured per setup (`pointlio_odom` on the Isaac config, `lio_odom`
-    /// upstream), so taking it from the header means a rename upstream needs no change here.
-    lio_odom_frame: String,
-    /// Body-frame linear velocity from LIO's own twist.
-    lio_linear: [f64; 2],
-    /// Yaw rate from the IMU's gyro (`imu_topic`), not from LIO — see [`Self::accept_imu`].
-    yaw_rate: f64,
-    /// Whether any IMU sample has arrived. Until one has, `yaw_rate` is the 0 it started at and
-    /// the odom topic says the robot is not turning; the tick says so (a wrong `imu_topic` for
-    /// the robot model looks exactly like that, and nothing else reports it).
-    imu_seen: bool,
-    /// `base_link -> lidar_frame` (the G23's `lidar_top_imu`, the M20's `imu`), looked up once
-    /// and cached: it is a static transform from the URDF, so there is nothing to re-read.
-    base_lidar: Option<Transform>,
     /// Whether the first `map -> odom` has gone out. Only drives the one-shot "localization
-    /// bridged" log line, which is the definitive "the robot is localized" signal.
+    /// bridged" line.
     localized: bool,
 }
 
@@ -66,145 +48,105 @@ impl LioBridgeData {
         logger: Logger,
     ) -> Self {
         Self {
-            config,
+            state: BridgeState::new(config.frames),
+            imu_topic: config.imu_topic,
+            transform_tolerance: config.transform_tolerance,
             odom_publisher,
             tf_publisher,
             clock,
             logger,
-            tf: TfBuffer::default(),
-            lio_pose: None,
-            lio_odom_frame: String::new(),
-            lio_linear: [0.0, 0.0],
-            yaw_rate: 0.0,
-            imu_seen: false,
-            base_lidar: None,
             localized: false,
         }
     }
 
     // --- sample intake, one per subscription -------------------------------------------------
 
-    /// The latest `pointlio/lio_odom`: the pose becomes `lio_odom -> lio_body`, the header's
-    /// frame becomes the LIO odom frame, and the body-frame linear velocity is kept for the odom
-    /// topic.
-    ///
-    /// **Difference from the C++ version:** a pose with a NaN or a non-unit quaternion is dropped
-    /// here rather than cached. The C++ would compose it and broadcast a NaN transform, which tf2
-    /// then rejects on every consumer with a far less helpful message. Dropping it leaves the
-    /// previous pose in place, the same policy the TF buffer applies to a malformed transform.
     pub fn accept_lio(&mut self, frame_id: &str, pose: Transform, linear: [f64; 2]) {
-        if pose.check_rigid().is_err() {
+        if self.state.accept_lio(frame_id, pose, linear).is_err() {
             log_warn!(
                 self.logger.throttle(LOG_THROTTLE),
                 "[LioBridge] Ignoring a pointlio/lio_odom pose that is not a finite rigid \
                  transform; holding the previous one"
             );
-            return;
         }
-        self.lio_pose = Some(pose);
-        if self.lio_odom_frame != frame_id {
-            self.lio_odom_frame = frame_id.to_owned();
-        }
-        self.lio_linear = linear;
     }
 
-    /// The latest gyro z on `imu_topic` (the G23's `livox/imu`, the M20's `/IMU`). The robot is
-    /// treated as planar, so gyro z is the yaw rate: the G23's IMU is inside its lidar, whose
-    /// 0.25 rad pitch this has always ignored, and the M20's is the body's, its axes the body's
-    /// (gravity reads along +z at rest, SyncAI-Robot-Workspace's syncai_pointlio m20.yaml).
-    ///
-    /// The raw gyro is used in preference to Point-LIO's own `twist.angular`, which
-    /// `pointlio_node` does populate from its EKF output-model state `x().omg`. An earlier
-    /// version of this comment claimed LIO left that field empty; it does not, and the estimate
-    /// is not the bias-free one it looks like: `pointlio_params.yaml` sets `gyr_cov_output:
-    /// 1000.0`, so the output model tracks the measurement almost instantly. Measured at
-    /// standstill on robot01 (2026-09-21, 40 s):
-    ///
-    /// ```text
-    /// Point-LIO twist.angular.z   mean +0.0620 deg/s   std 0.005672
-    /// livox/imu gyro z (this)     mean +0.0907 deg/s   std 0.000964
-    /// ```
-    ///
-    /// Same residual bias either way — and nothing downstream integrates it — but Point-LIO's
-    /// is 5.9x noisier. Switching would only add noise.
     pub fn accept_imu(&mut self, gyro_z: f64) {
-        self.imu_seen = true;
-        self.yaw_rate = gyro_z;
+        self.state.accept_imu(gyro_z);
     }
 
     pub fn accept_transform(&mut self, parent: &str, child: &str, transform: Transform) {
-        if let Err(e) = self.tf.insert(parent, child, transform) {
-            self.warn_invalid_transform(parent, child, e);
+        if let Err(reason) = self.state.accept_transform(parent, child, transform) {
+            log_warn!(
+                self.logger.throttle(LOG_THROTTLE),
+                "[LioBridge] Ignoring TF '{parent}' -> '{child}': {reason}"
+            );
         }
-    }
-
-    fn warn_invalid_transform(&self, parent: &str, child: &str, reason: InvalidTransform) {
-        log_warn!(
-            self.logger.throttle(LOG_THROTTLE),
-            "[LioBridge] Ignoring TF '{parent}' -> '{child}': {reason}"
-        );
     }
 
     // --- the tick ------------------------------------------------------------------------------
 
-    /// One publish tick, in the C++ order: `odom -> base_link` and the odom topic first, which
-    /// need only LIO and the extrinsic; then `map -> odom`, which additionally needs the
-    /// localizer's correction and is skipped — not failed — while that is absent.
-    ///
-    /// The node deliberately does NOT wait for localization before publishing the odom chain,
-    /// mirroring AMCL, where `odom -> base_link` exists before an initial pose is given. The
-    /// robot can be driven and the odom-frame local costmap works before relocalize.
     pub fn on_timer(&mut self) {
-        let Some(lio_pose) = self.lio_pose else {
-            log_info!(
-                self.logger.throttle(LOG_THROTTLE),
-                "[LioBridge] waiting for pointlio/lio_odom (LIO initializing?)"
-            );
-            return;
-        };
-        let Some(base_lidar) = self.base_lidar() else {
-            return;
-        };
+        match self.state.tick() {
+            Tick::WaitingForLio => {
+                log_info!(
+                    self.logger.throttle(LOG_THROTTLE),
+                    "[LioBridge] waiting for pointlio/lio_odom (LIO initializing?)"
+                );
+            }
+            Tick::WaitingForExtrinsic(e) => {
+                let frames = self.state.frames();
+                log_info!(
+                    self.logger.throttle(LOG_THROTTLE),
+                    "[LioBridge] waiting for {} -> {}: {e}",
+                    frames.base,
+                    frames.lidar,
+                );
+            }
+            Tick::Odom {
+                odom_base,
+                linear,
+                yaw_rate,
+                map_odom,
+            } => self.publish(odom_base, linear, yaw_rate, map_odom),
+        }
+    }
 
-        let chain = bridge::odom_to_base(lio_pose, base_lidar);
-
+    fn publish(
+        &mut self,
+        odom_base: Pose2D,
+        linear: [f64; 2],
+        yaw_rate: Option<f64>,
+        map_odom: Result<Pose2D, LookupError>,
+    ) {
         let now = self.clock.now();
-        // Future-dated by transform_tolerance, the same trick AMCL uses: consumers can
-        // interpolate up to that far ahead without hitting an extrapolation error, which also
-        // bridges the gap between LIO's ~10 Hz updates and this node's 20 Hz republishing.
         let tf_stamp = stamp_of(
             now.nsec
-                .saturating_add(duration_nsec(self.config.transform_tolerance)),
+                .saturating_add(duration_nsec(self.transform_tolerance)),
         );
+        let frames = self.state.frames();
 
-        // odom -> base_link: published before relocalization, like AMCL where the odom chain
-        // exists before an initial pose.
-        self.broadcast(
-            &tf_stamp,
-            &self.config.odom_frame,
-            &self.config.base_frame,
-            chain.odom_base,
-        );
+        self.broadcast(&tf_stamp, &frames.odom, &frames.base, odom_base);
 
-        // Odometry topic for the twist consumers (controller_server, task_runner, robot_state —
-        // none of them read the pose; they take it from TF). Still published without an IMU
-        // sample — the pose chain does not need one — but said, because the yaw rate is then a
-        // constant 0 that reads as a robot standing still.
-        if !self.imu_seen {
+        // Published without an IMU sample too — the pose chain does not need one — but said,
+        // because the yaw rate is then a constant 0 that reads as a robot standing still.
+        if yaw_rate.is_none() {
             log_warn!(
                 self.logger.throttle(LOG_THROTTLE),
                 "[LioBridge] no sample on imu_topic '{}' yet: the odom topic's angular.z is 0 \
                  until one arrives (is that this robot model's IMU topic, and is it published?)",
-                self.config.imu_topic,
+                self.imu_topic,
             );
         }
-        self.publish_odom(stamp_of(now.nsec), chain.odom_base);
+        self.publish_odom(
+            stamp_of(now.nsec),
+            odom_base,
+            linear,
+            yaw_rate.unwrap_or(0.0),
+        );
 
-        // map -> odom: needs the localizer's map -> lio_odom, which only exists after
-        // /<robot_id>/relocalize has been given a map (or the INI's [initial_pose] / an
-        // initialpose message has done the same).
-        let map_lio_odom = match self.tf.lookup(&self.config.map_frame, &self.lio_odom_frame) {
-            Ok(t) => t,
+        let map_odom = match map_odom {
+            Ok(pose) => pose,
             Err(e) => {
                 log_info!(
                     self.logger.throttle(LOG_THROTTLE),
@@ -213,22 +155,15 @@ impl LioBridgeData {
                 return;
             }
         };
-
-        let map_odom = bridge::map_to_odom(map_lio_odom, chain);
-        self.broadcast(
-            &tf_stamp,
-            &self.config.map_frame,
-            &self.config.odom_frame,
-            map_odom,
-        );
+        self.broadcast(&tf_stamp, &frames.map, &frames.odom, map_odom);
 
         if !self.localized {
             self.localized = true;
             log_info!(
                 &self.logger,
                 "[LioBridge] localization bridged: {} -> {} = ({:.3}, {:.3}, yaw {:.3})",
-                self.config.map_frame,
-                self.config.odom_frame,
+                frames.map,
+                frames.odom,
                 map_odom.x,
                 map_odom.y,
                 map_odom.yaw,
@@ -236,41 +171,8 @@ impl LioBridgeData {
         }
     }
 
-    /// The cached static `base_link -> lidar_frame` mount extrinsic, looked up on first use.
-    ///
-    /// Until it resolves the node publishes nothing at all — not even the odom chain — because
-    /// the whole tick depends on it. `lidar_frame` must therefore name a real frame of the
-    /// robot model's URDF, published by `syncai_bringup`: on the G23 it comes from
-    /// `lidar_top_joint` and `lidar_top_imu_joint` (two static links, which the lookup walks),
-    /// on the M20 from `imu_joint`. A G23 name on an M20 waits here for good, which is why the
-    /// name is in the model's params file and not in the launch.
-    fn base_lidar(&mut self) -> Option<Transform> {
-        if let Some(cached) = self.base_lidar {
-            return Some(cached);
-        }
-        match self
-            .tf
-            .lookup(&self.config.base_frame, &self.config.lidar_frame)
-        {
-            Ok(t) => {
-                self.base_lidar = Some(t);
-                Some(t)
-            }
-            Err(e) => {
-                log_info!(
-                    self.logger.throttle(LOG_THROTTLE),
-                    "[LioBridge] waiting for {} -> {}: {e}",
-                    self.config.base_frame,
-                    self.config.lidar_frame,
-                );
-                None
-            }
-        }
-    }
-
-    /// One `TransformStamped` per `TFMessage`, exactly as `tf2_ros::TransformBroadcaster::
-    /// sendTransform(const TransformStamped &)` does — so the two broadcasts of a tick arrive at
-    /// listeners as two messages, as they do from the C++ node.
+    /// One `TransformStamped` per `TFMessage`, as `tf2_ros::TransformBroadcaster::sendTransform`
+    /// sends a single transform: the two broadcasts of a tick reach listeners as two messages.
     fn broadcast(&self, stamp: &TimeMsg, frame_id: &str, child_frame_id: &str, pose: Pose2D) {
         let msg = TFMessage {
             transforms: vec![TransformStamped {
@@ -290,26 +192,23 @@ impl LioBridgeData {
         }
     }
 
-    /// The odom topic: planar pose, LIO's body-frame linear velocity, and the IMU yaw rate.
-    ///
-    /// Covariances are never populated (both arrays stay all-zero), and the twist is copied from
-    /// the LIO body frame into a message whose `child_frame_id` is `base_link` without rotating
-    /// by the mount extrinsic — with the 0.25 rad mount pitch that is roughly a 3% underestimate
-    /// of forward speed. Both are inherited from the C++ version and fine for the consumers
-    /// listed above.
-    fn publish_odom(&self, stamp: TimeMsg, pose: Pose2D) {
+    /// The odom topic, for its twist: no consumer reads the pose out of it. The covariances stay
+    /// all-zero, and the twist is LIO's body-frame one, not rotated by the mount extrinsic
+    /// (README, "Gotchas").
+    fn publish_odom(&self, stamp: TimeMsg, pose: Pose2D, linear: [f64; 2], yaw_rate: f64) {
+        let frames = self.state.frames();
         let mut odom = Odometry {
             header: Header {
                 stamp,
-                frame_id: self.config.odom_frame.clone(),
+                frame_id: frames.odom.clone(),
             },
-            child_frame_id: self.config.base_frame.clone(),
+            child_frame_id: frames.base.clone(),
             ..Default::default()
         };
         odom.pose.pose = pose.into();
-        odom.twist.twist.linear.x = self.lio_linear[0];
-        odom.twist.twist.linear.y = self.lio_linear[1];
-        odom.twist.twist.angular.z = self.yaw_rate;
+        odom.twist.twist.linear.x = linear[0];
+        odom.twist.twist.linear.y = linear[1];
+        odom.twist.twist.angular.z = yaw_rate;
 
         if let Err(e) = self.odom_publisher.publish(odom) {
             log_error!(

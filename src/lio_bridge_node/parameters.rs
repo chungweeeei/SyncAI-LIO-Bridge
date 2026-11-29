@@ -2,6 +2,8 @@ use rclrs::*;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::tick::Frames;
+
 /// The range a rate parameter may turn into.
 ///
 /// Both ends are guards the C++ version does not have: it divides `1.0 / rate` straight into a
@@ -59,20 +61,11 @@ fn tolerance_from_seconds(seconds: f64) -> Option<Duration> {
 /// Held as plain owned values rather than read through the parameter handles on every tick: they
 /// cannot change (see [`Parameters`]).
 pub struct Config {
-    /// Never namespaced: `map` is the one frame every robot shares.
-    pub map_frame: String,
-    /// TF frame names are not namespaced by ROS; the launch file prefixes these three with
-    /// `<robot_id>/` itself.
-    pub base_frame: String,
-    pub odom_frame: String,
-    /// Must name the URDF's link for the IMU Point-LIO's body frame physically is, published by
-    /// `syncai_bringup`: the G23's `lidar_top_imu` (its MID360's IMU), the M20's `imu` (the body
-    /// IMU). The robot model's params file names it and the launch prefixes it. Without it the
-    /// node publishes nothing at all — the extrinsic lookup gates the whole timer body.
-    pub lidar_frame: String,
-    /// Where that IMU's samples are, for the yaw rate: relative (`livox/imu`, under
-    /// `/<robot_id>`) for the G23's Livox driver, absolute (`/IMU`) for the M20, whose IMU is the
-    /// vendor stack's and published with no namespace. From the robot model's params file.
+    pub frames: Frames,
+    /// Where the samples of the IMU `frames.lidar` names are, for the yaw rate: relative
+    /// (`livox/imu`, under `/<robot_id>`) for the G23's Livox driver, absolute (`/IMU`) for the
+    /// M20, whose IMU is the vendor stack's and published with no namespace. From the robot
+    /// model's params file.
     pub imu_topic: String,
     pub publish_period: Duration,
     /// How far ahead of `now` every TF stamp is dated, the same trick AMCL uses: consumers can
@@ -164,10 +157,12 @@ impl Parameters {
         });
 
         let config = Config {
-            map_frame: map_frame.get().to_string(),
-            base_frame: base_frame.get().to_string(),
-            odom_frame: odom_frame.get().to_string(),
-            lidar_frame: lidar_frame.get().to_string(),
+            frames: Frames {
+                map: map_frame.get().to_string(),
+                odom: odom_frame.get().to_string(),
+                base: base_frame.get().to_string(),
+                lidar: lidar_frame.get().to_string(),
+            },
             imu_topic: imu_topic.get().to_string(),
             publish_period: period_from_rate(publish_rate.get()),
             transform_tolerance: tolerance,
@@ -176,10 +171,10 @@ impl Parameters {
         log_info!(
             node.logger(),
             "[Parameters] frames: map '{}', odom '{}', base '{}', lidar '{}'",
-            config.map_frame,
-            config.odom_frame,
-            config.base_frame,
-            config.lidar_frame,
+            config.frames.map,
+            config.frames.odom,
+            config.frames.base,
+            config.frames.lidar,
         );
         log_info!(
             node.logger(),

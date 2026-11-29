@@ -7,6 +7,7 @@ mod subscribers;
 #[cfg(test)]
 mod test_util;
 mod tf;
+mod tick;
 
 use std::error::Error;
 
