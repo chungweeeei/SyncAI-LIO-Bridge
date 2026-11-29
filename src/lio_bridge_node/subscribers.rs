@@ -26,7 +26,7 @@ use super::state::LioBridgeData;
 /// so the static transforms published before this node started are still delivered. Without the
 /// transient-local the `base_link -> lidar_top_imu` extrinsic — published exactly once by
 /// `robot_state_publisher`, usually long before this node starts — would never arrive.
-pub const TF_DEPTH: u32 = 100;
+const TF_DEPTH: u32 = 100;
 
 pub struct Subscriptions {
     _lio: WorkerSubscription<Odometry, LioBridgeData>,

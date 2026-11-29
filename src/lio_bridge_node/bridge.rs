@@ -31,6 +31,7 @@ pub struct OdomChain {
 /// lidar, from the URDF) maps it back to the robot base: `lio_odom -> base = lio_odom -> lio_body
 /// · lidar -> base`, where `lidar` is that IMU link. The LIO odom frame is then taken to BE the
 /// odom frame — nothing else publishes one.
+#[must_use]
 pub fn odom_to_base(lio_pose: Transform, base_lidar: Transform) -> OdomChain {
     let lio_odom_base = lio_pose.then(base_lidar.inverse());
     OdomChain {
@@ -47,6 +48,7 @@ pub fn odom_to_base(lio_pose: Transform, base_lidar: Transform) -> OdomChain {
 /// result planar and consistent with the `odom -> base_link` that was just broadcast, without
 /// throwing away the tilt before the map-frame composition: projecting `lio_odom -> base` first
 /// and then multiplying by a tilted `map -> lio_odom` would not give the same planar pose.
+#[must_use]
 pub fn map_to_odom(map_lio_odom: Transform, chain: OdomChain) -> Pose2D {
     let map_base = Pose2D::project(map_lio_odom.then(chain.lio_odom_base));
     Pose2D::project(

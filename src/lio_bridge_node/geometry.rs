@@ -42,6 +42,7 @@ impl Default for Quaternion {
 
 impl Quaternion {
     /// A rotation of `yaw` radians about Z, i.e. `tf2::Quaternion::setRPY(0, 0, yaw)`.
+    #[must_use]
     pub fn from_yaw(yaw: f64) -> Self {
         let (sin, cos) = (yaw / 2.0).sin_cos();
         Self {
@@ -53,6 +54,7 @@ impl Quaternion {
     }
 
     /// Hamilton product, i.e. "apply `rhs` first, then `self`".
+    #[must_use]
     pub fn multiply(self, rhs: Self) -> Self {
         Self {
             x: self.w * rhs.x + self.x * rhs.w + self.y * rhs.z - self.z * rhs.y,
@@ -64,6 +66,7 @@ impl Quaternion {
 
     /// The inverse rotation. Only correct for a unit quaternion, which
     /// [`Transform::check_rigid`] establishes for everything a message brings in.
+    #[must_use]
     pub fn conjugate(self) -> Self {
         Self {
             x: -self.x,
@@ -73,6 +76,7 @@ impl Quaternion {
         }
     }
 
+    #[must_use]
     pub fn rotate(self, v: [f64; 3]) -> [f64; 3] {
         // q * (0, v) * q^-1, expanded so no temporary quaternion is built
         let u = [self.x, self.y, self.z];
@@ -85,10 +89,12 @@ impl Quaternion {
         ]
     }
 
+    #[must_use]
     pub fn norm(self) -> f64 {
         (self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w).sqrt()
     }
 
+    #[must_use]
     pub fn is_finite(self) -> bool {
         [self.x, self.y, self.z, self.w]
             .iter()
@@ -101,6 +107,7 @@ impl Quaternion {
     /// Deliberately NOT `tf2::getYaw`, which has a degenerate branch at +/-90 degrees of pitch
     /// that reports a yaw of 0. The C++ node never used it, so reproducing it would make this a
     /// different node, not a port.
+    #[must_use]
     pub fn yaw(self) -> f64 {
         let m10 = 2.0 * (self.x * self.y + self.w * self.z);
         let m00 = 1.0 - 2.0 * (self.y * self.y + self.z * self.z);
@@ -129,6 +136,7 @@ pub struct Transform {
 impl Transform {
     /// Compose: `self` is `A <- B` and `rhs` is `B <- C`, so the result is `A <- C`. This is
     /// `tf2::Transform::operator*` with the operands in the same order.
+    #[must_use]
     pub fn then(self, rhs: Self) -> Self {
         let t = self.rotation.rotate(rhs.translation);
         Self {
@@ -142,6 +150,7 @@ impl Transform {
     }
 
     /// `A <- B` becomes `B <- A`.
+    #[must_use]
     pub fn inverse(self) -> Self {
         let rotation = self.rotation.conjugate();
         let t = rotation.rotate(self.translation);
@@ -151,6 +160,7 @@ impl Transform {
         }
     }
 
+    #[must_use]
     pub fn is_finite(self) -> bool {
         self.translation.iter().all(|v| v.is_finite()) && self.rotation.is_finite()
     }
@@ -186,6 +196,7 @@ pub struct Pose2D {
 
 impl Pose2D {
     /// The C++ `project_2d()`.
+    #[must_use]
     pub fn project(t: Transform) -> Self {
         Self {
             x: t.translation[0],
@@ -195,6 +206,7 @@ impl Pose2D {
     }
 
     /// The C++ `pose_2d_transform()`: back to a rigid transform with z / roll / pitch zero.
+    #[must_use]
     pub fn to_transform(self) -> Transform {
         Transform {
             translation: [self.x, self.y, 0.0],

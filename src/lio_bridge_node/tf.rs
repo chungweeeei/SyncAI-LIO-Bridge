@@ -75,6 +75,8 @@ impl fmt::Display for InvalidTransform {
     }
 }
 
+impl std::error::Error for InvalidTransform {}
+
 /// Why a lookup failed. All three mean the same thing to the node — keep waiting — but they say
 /// very different things to whoever reads the log.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +104,8 @@ impl fmt::Display for LookupError {
         }
     }
 }
+
+impl std::error::Error for LookupError {}
 
 struct Link {
     parent: String,

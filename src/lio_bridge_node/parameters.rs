@@ -12,9 +12,9 @@ const MIN_PERIOD: Duration = Duration::from_millis(1);
 const MAX_PERIOD: Duration = Duration::from_secs(3600);
 
 /// The code default, and what the launch file passes too.
-pub const DEFAULT_PUBLISH_RATE_HZ: f64 = 20.0;
+const DEFAULT_PUBLISH_RATE_HZ: f64 = 20.0;
 /// The code default, and what the launch file passes too.
-pub const DEFAULT_TRANSFORM_TOLERANCE_S: f64 = 0.1;
+const DEFAULT_TRANSFORM_TOLERANCE_S: f64 = 0.1;
 
 /// Hz -> timer period.
 ///
@@ -22,7 +22,7 @@ pub const DEFAULT_TRANSFORM_TOLERANCE_S: f64 = 0.1;
 /// it is clamped to a slow but harmless 1 Hz rather than trusted. NaN and infinity take the same
 /// path, and the resulting period is then held inside [`MIN_PERIOD`]..=[`MAX_PERIOD`].
 #[must_use]
-pub fn period_from_rate(rate_hz: f64) -> Duration {
+fn period_from_rate(rate_hz: f64) -> Duration {
     let safe_rate = if rate_hz > 0.0 && rate_hz.is_finite() {
         rate_hz
     } else {
@@ -45,7 +45,7 @@ pub fn period_from_rate(rate_hz: f64) -> Duration {
 /// infinite value is therefore reported to the caller (who logs it) and replaced with 0 — the
 /// stamp is then simply `now`, which is what a nav stack sees from any plain odometry source.
 #[must_use]
-pub fn tolerance_from_seconds(seconds: f64) -> Option<Duration> {
+fn tolerance_from_seconds(seconds: f64) -> Option<Duration> {
     if !(seconds >= 0.0 && seconds.is_finite()) {
         return None;
     }
