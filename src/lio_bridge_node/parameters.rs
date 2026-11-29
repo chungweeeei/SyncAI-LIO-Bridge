@@ -2,6 +2,8 @@ use rclrs::*;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::tick::Frames;
+
 /// The range a rate parameter may turn into.
 ///
 /// Both ends are guards the C++ version does not have: it divides `1.0 / rate` straight into a
@@ -12,9 +14,9 @@ const MIN_PERIOD: Duration = Duration::from_millis(1);
 const MAX_PERIOD: Duration = Duration::from_secs(3600);
 
 /// The code default, and what the launch file passes too.
-pub const DEFAULT_PUBLISH_RATE_HZ: f64 = 20.0;
+const DEFAULT_PUBLISH_RATE_HZ: f64 = 20.0;
 /// The code default, and what the launch file passes too.
-pub const DEFAULT_TRANSFORM_TOLERANCE_S: f64 = 0.1;
+const DEFAULT_TRANSFORM_TOLERANCE_S: f64 = 0.1;
 
 /// Hz -> timer period.
 ///
@@ -22,7 +24,7 @@ pub const DEFAULT_TRANSFORM_TOLERANCE_S: f64 = 0.1;
 /// it is clamped to a slow but harmless 1 Hz rather than trusted. NaN and infinity take the same
 /// path, and the resulting period is then held inside [`MIN_PERIOD`]..=[`MAX_PERIOD`].
 #[must_use]
-pub fn period_from_rate(rate_hz: f64) -> Duration {
+fn period_from_rate(rate_hz: f64) -> Duration {
     let safe_rate = if rate_hz > 0.0 && rate_hz.is_finite() {
         rate_hz
     } else {
@@ -45,7 +47,7 @@ pub fn period_from_rate(rate_hz: f64) -> Duration {
 /// infinite value is therefore reported to the caller (who logs it) and replaced with 0 — the
 /// stamp is then simply `now`, which is what a nav stack sees from any plain odometry source.
 #[must_use]
-pub fn tolerance_from_seconds(seconds: f64) -> Option<Duration> {
+fn tolerance_from_seconds(seconds: f64) -> Option<Duration> {
     if !(seconds >= 0.0 && seconds.is_finite()) {
         return None;
     }
@@ -59,16 +61,12 @@ pub fn tolerance_from_seconds(seconds: f64) -> Option<Duration> {
 /// Held as plain owned values rather than read through the parameter handles on every tick: they
 /// cannot change (see [`Parameters`]).
 pub struct Config {
-    /// Never namespaced: `map` is the one frame every robot shares.
-    pub map_frame: String,
-    /// TF frame names are not namespaced by ROS; the launch file prefixes these three with
-    /// `<robot_id>/` itself.
-    pub base_frame: String,
-    pub odom_frame: String,
-    /// Must name the URDF's link for the lidar's IMU (`lidar_top_imu`), published by
-    /// `syncai_bringup`. Without it the node publishes nothing at all — the extrinsic lookup gates
-    /// the whole timer body.
-    pub lidar_frame: String,
+    pub frames: Frames,
+    /// Where the samples of the IMU `frames.lidar` names are, for the yaw rate: relative
+    /// (`livox/imu`, under `/<robot_id>`) for the G23's Livox driver, absolute (`/IMU`) for the
+    /// M20, whose IMU is the vendor stack's and published with no namespace. From the robot
+    /// model's params file.
+    pub imu_topic: String,
     pub publish_period: Duration,
     /// How far ahead of `now` every TF stamp is dated, the same trick AMCL uses: consumers can
     /// interpolate up to that far ahead without hitting an extrapolation error, which also
@@ -92,6 +90,7 @@ pub struct Parameters {
     _base_frame: ReadOnlyParameter<Arc<str>>,
     _odom_frame: ReadOnlyParameter<Arc<str>>,
     _lidar_frame: ReadOnlyParameter<Arc<str>>,
+    _imu_topic: ReadOnlyParameter<Arc<str>>,
     _publish_rate: ReadOnlyParameter<f64>,
     _transform_tolerance: ReadOnlyParameter<f64>,
 }
@@ -127,7 +126,14 @@ impl Parameters {
         let lidar_frame = text(
             "lidar_frame",
             "lidar_top_imu",
-            "the URDF link of the lidar IMU Point-LIO's body frame physically is; must exist in TF",
+            "the URDF link of the IMU Point-LIO's body frame physically is; must exist in TF. \
+             From the robot model's params file (g23: lidar_top_imu, m20: imu)",
+        )?;
+        let imu_topic = text(
+            "imu_topic",
+            "livox/imu",
+            "sensor_msgs/Imu topic of that IMU, read for the yaw rate; relative names resolve \
+             under /<robot_id>. From the robot model's params file (g23: livox/imu, m20: /IMU)",
         )?;
         let publish_rate = number(
             "publish_rate",
@@ -151,10 +157,13 @@ impl Parameters {
         });
 
         let config = Config {
-            map_frame: map_frame.get().to_string(),
-            base_frame: base_frame.get().to_string(),
-            odom_frame: odom_frame.get().to_string(),
-            lidar_frame: lidar_frame.get().to_string(),
+            frames: Frames {
+                map: map_frame.get().to_string(),
+                odom: odom_frame.get().to_string(),
+                base: base_frame.get().to_string(),
+                lidar: lidar_frame.get().to_string(),
+            },
+            imu_topic: imu_topic.get().to_string(),
             publish_period: period_from_rate(publish_rate.get()),
             transform_tolerance: tolerance,
         };
@@ -162,10 +171,15 @@ impl Parameters {
         log_info!(
             node.logger(),
             "[Parameters] frames: map '{}', odom '{}', base '{}', lidar '{}'",
-            config.map_frame,
-            config.odom_frame,
-            config.base_frame,
-            config.lidar_frame,
+            config.frames.map,
+            config.frames.odom,
+            config.frames.base,
+            config.frames.lidar,
+        );
+        log_info!(
+            node.logger(),
+            "[Parameters] yaw rate from '{}'",
+            config.imu_topic,
         );
         log_info!(
             node.logger(),
@@ -180,6 +194,7 @@ impl Parameters {
                 _base_frame: base_frame,
                 _odom_frame: odom_frame,
                 _lidar_frame: lidar_frame,
+                _imu_topic: imu_topic,
                 _publish_rate: publish_rate,
                 _transform_tolerance: transform_tolerance,
             },

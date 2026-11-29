@@ -4,7 +4,7 @@
 //! unit-tested here against hand-computable poses, without a ROS environment or the robot.
 //!
 //! ```text
-//! odom -> base  =  (lio_odom -> lio_body) · (base_link -> lidar_top_imu)⁻¹    then P2D
+//! odom -> base  =  (lio_odom -> lio_body) · (base_link -> lidar_frame)⁻¹      then P2D
 //! map  -> base  =  (map -> lio_odom) · (lio_odom -> base)                      (unprojected)
 //! map  -> odom  =  P2D(map -> base) · P2D(odom -> base)⁻¹
 //! ```
@@ -26,11 +26,11 @@ pub struct OdomChain {
 
 /// `odom -> base_link` from the LIO pose and the lidar mount extrinsic.
 ///
-/// Point-LIO's "body" frame is physically the lidar's built-in IMU, so the static
-/// `base_link -> lidar_top_imu` extrinsic (the lidar mount plus the IMU's offset inside the
-/// lidar, from the URDF) maps it back to the robot base: `lio_odom -> base = lio_odom -> lio_body
-/// · lidar -> base`, where `lidar` is that IMU link. The LIO odom frame is then taken to BE the
-/// odom frame — nothing else publishes one.
+/// Point-LIO's "body" frame is physically an IMU (the one inside the G23's lidar, the M20's body
+/// IMU), so the static `base_link -> lidar_frame` extrinsic from the URDF maps it back to the
+/// robot base: `lio_odom -> base = lio_odom -> lio_body · lidar -> base`, where `lidar` is that
+/// IMU's link. The LIO odom frame is then taken to BE the odom frame — nothing else publishes one.
+#[must_use]
 pub fn odom_to_base(lio_pose: Transform, base_lidar: Transform) -> OdomChain {
     let lio_odom_base = lio_pose.then(base_lidar.inverse());
     OdomChain {
@@ -47,6 +47,7 @@ pub fn odom_to_base(lio_pose: Transform, base_lidar: Transform) -> OdomChain {
 /// result planar and consistent with the `odom -> base_link` that was just broadcast, without
 /// throwing away the tilt before the map-frame composition: projecting `lio_odom -> base` first
 /// and then multiplying by a tilted `map -> lio_odom` would not give the same planar pose.
+#[must_use]
 pub fn map_to_odom(map_lio_odom: Transform, chain: OdomChain) -> Pose2D {
     let map_base = Pose2D::project(map_lio_odom.then(chain.lio_odom_base));
     Pose2D::project(
@@ -60,14 +61,8 @@ pub fn map_to_odom(map_lio_odom: Transform, chain: OdomChain) -> Pose2D {
 mod tests {
     use super::*;
     use crate::lio_bridge_node::geometry::Quaternion;
+    use crate::lio_bridge_node::test_util::{assert_close, pitch};
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
-
-    fn assert_close(actual: f64, expected: f64) {
-        assert!(
-            (actual - expected).abs() < 1e-9,
-            "expected {expected}, got {actual}"
-        );
-    }
 
     fn assert_pose_close(actual: Pose2D, expected: Pose2D) {
         assert_close(actual.x, expected.x);
@@ -79,16 +74,7 @@ mod tests {
         Pose2D { x, y, yaw }.to_transform()
     }
 
-    fn pitch(angle: f64) -> Quaternion {
-        Quaternion {
-            x: 0.0,
-            y: (angle / 2.0).sin(),
-            z: 0.0,
-            w: (angle / 2.0).cos(),
-        }
-    }
-
-    /// The robot's actual mount: lidar_top 0.2 m ahead of and 0.5 m above base_link, pitched
+    /// A mount like the G23's: the IMU 0.2 m ahead of and 0.5 m above base_link, pitched
     /// 0.25 rad.
     fn lidar_mount() -> Transform {
         Transform {

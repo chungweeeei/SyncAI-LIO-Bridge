@@ -3,21 +3,27 @@
 The ROS 2 package `syncai_lio_bridge`, written in Rust (`rclrs` 0.8): the robot's only odometry
 source and its localization provider. It turns the Point-LIO chain (`map → pointlio_odom →
 pointlio_body`) into the planar `odom → base_link` TF, the `odom` topic and the AMCL-style
-`map → odom` correction, all at 20 Hz. It is a port of
-`~/Projects/SyncAI-Robot-Workspace/src/syncai_lio_bridge` (C++ / rclcpp), and **its external
-interface must stay identical to the C++ version** (node name and executable `lio_bridge_node`,
-`lio_bridge.launch.py`, parameter names, topics, frames, message types, QoS): the whole nav stack
-depends on it. When behaviour is in doubt, the C++ version is authoritative; the README's
+`map → odom` correction, all at 20 Hz. It is a port of the C++ / rclcpp `syncai_lio_bridge` the
+Workspace carried before this repo took its place there, and **its external interface must stay
+that node's** (node name and executable `lio_bridge_node`, `lio_bridge.launch.py`, parameter
+names, topics, frames, message types, QoS, and the text of its log lines): the whole nav stack
+depends on it. The C++ source is in the Workspace's git history only (tracked there until its
+commit `0ee6788`, 2026-10-04), so the README is the description of the node's behaviour; its
 "Differences from the C++ version" lists every knowing deviation and must stay complete.
 
 Its siblings are SyncAI-Robot-State and SyncAI-Robot-Driver-Manager (also Rust/rclrs), whose
-layout and conventions this repo copies; `tf.rs` is shared with SyncAI-Robot-State almost verbatim.
+layout and conventions this repo copies. SyncAI-Robot-State has a `tf.rs` of the same design, but
+the two are maintained apart and have diverged (it keeps `Quaternion` / `Transform` inside it,
+and its yaw is `tf2::getYaw`'s): edit this one freely, and do not expect a fix to carry over.
 
 **The repo root is the package itself** (`package.xml` and `Cargo.toml` are at the root); the
 Workspace pulls it into `src/syncai_lio_bridge` with vcstool (replacing the C++ version).
 `.devcontainer/` is only for developing this repo on its own. There is no Makefile,
-docker-compose, params YAML or `interface.repos`: the launch file passes every parameter inline,
-and the node uses only standard message packages.
+docker-compose or `interface.repos`: the node uses only standard message packages. The launch
+file passes every parameter inline but the two that differ between robot models, `lidar_frame`
+and `imu_topic`, which are in `params/models/<robot_model>.yaml` (`g23`, `m20`; 2026-11-25, bare
+`/**` key) and picked by the system INI's `[system] robot_model`; the launch refuses a model with
+no file. A new robot model is a file there, not an edit to the launch or to `subscribers.rs`.
 
 ## Build and test
 
@@ -65,23 +71,29 @@ containers, so a node started here joins a graph that may include the real robot
 publishes `/tf`**: a copy started against the robot's domain broadcasts a second `odom →
 base_link` and `map → odom` into the robot's TF tree and corrupts its localization. When testing
 with fake `/tf` or `pointlio/lio_odom` publishers, `export ROS_DOMAIN_ID=77` so nothing here can
-reach anything real (the real robot is domain 1).
+reach anything real: a G23 runs on domain 1, an M20 on its vendor's domain 0, where our `/tf` is
+shared with the vendor's stack.
 
 ## Architecture (`src/lio_bridge_node/`)
 
 | File | Responsibility |
 | --- | --- |
 | `mod.rs` | Wiring: parameters → the two publishers → one worker → four subscriptions + one timer |
-| `parameters.rs` | The six load-time parameters (all read-only), Hz -> period, seconds -> tolerance |
-| `state.rs` | The worker payload: sample intake, the cached extrinsic, and the publish tick (`on_timer`) |
-| `subscribers.rs` | The four subscriptions and their QoS; `geometry_msgs` -> `geometry` at the boundary |
-| `geometry.rs` | **Pure** `Quaternion` / `Transform` / `Pose2D`, the `tf2` arithmetic; unit-tested |
+| `parameters.rs` | The seven load-time parameters (all read-only), Hz -> period, seconds -> tolerance |
+| `state.rs` | The worker payload, I/O only: feeds samples to `BridgeState`, and `on_timer` is an exhaustive `match` on its `Tick` that logs and publishes |
+| `subscribers.rs` | The four subscriptions and their QoS |
+| `convert.rs` | The message boundary in both directions, as `From` impls (`geometry_msgs` <-> `geometry`), plus the stamp and frame-id helpers; unit-tested |
+| `tick.rs` | **Pure** `BridgeState` (the samples, the TF buffer, the cached extrinsic) and `tick()`, which decides what a tick publishes: the startup order lives here; unit-tested |
+| `geometry.rs` | **Pure** `Quaternion` / `Transform` / `Pose2D`, the `tf2` arithmetic, and `check_rigid()`; unit-tested |
 | `tf.rs` | **Pure** TF buffer + lookup replacing `tf2_ros`; no ROS types, all unit-tested |
 | `bridge.rs` | **Pure** `odom_to_base` and `map_to_odom`, the two formulas in the README; unit-tested |
+| `test_util.rs` | `cfg(test)`: `assert_close` and `pitch`, shared by the test modules |
 
 New logic that can be expressed over plain Rust types goes in `geometry.rs` / `tf.rs` /
-`bridge.rs` with unit tests; the ROS messages are converted at the subscription boundary so those
-tests need neither a ROS environment nor the robot.
+`bridge.rs` / `tick.rs` with unit tests; a conversion to or from a message goes in `convert.rs`,
+once. `state.rs` should stay a place where nothing is decided: a new condition on what gets
+published is a `Tick` variant or field, with a test, not an `if` between two publishes. A
+transform read off a message goes through `Transform::check_rigid()` before it is composed.
 
 **Threading:** everything runs on ONE rclrs `Worker`, which is why there is no mutex anywhere.
 Nothing blocks — the TF lookups are hash lookups in memory and the publishes are asynchronous — so
@@ -108,7 +120,7 @@ lookup's answer; `tf.rs` has a test for exactly that.
   backgrounded with `&` in a non-interactive shell script ignores SIGINT; send SIGTERM to stop it.
 - **`ros-env` versions**: the package uses `ros-env` 0.2 while rclrs uses 0.3 internally, and their
   message types are incompatible. Do not use rclrs helpers that return message types (e.g.
-  `Time::to_ros_msg`); `state.rs` builds the stamp from `Time::nsec`.
+  `Time::to_ros_msg`); `convert.rs` builds the stamp from `Time::nsec`.
 - The `Message` trait under `rclrs::*` is `rosidl_runtime_rs::Message`.
 - Message packages do not go in `Cargo.toml` but in `<depend>` in `package.xml`; without it
   `ros_env::<pkg>` does not exist. Every generated message type implements `Default`, including
@@ -133,6 +145,7 @@ lookup's answer; `tf.rs` has a test for exactly that.
   `unsafe_code = "forbid"` and `clippy::all`.
 - Commits use Conventional Commits (`.github/prompt/copilot-commit-message-instructions.md`), in
   English.
-- The launch file is byte-for-byte the C++ package's apart from `lidar_frame`, which names
-  `lidar_top_imu` (the lidar's IMU) since 2026-10 — the README's "Differences from the C++
-  version" has why; a change to how `robot_id` is read belongs in both.
+- The launch file reads `robot_id` as the C++ package's does (a change to that belongs in both)
+  and differs from it in `lidar_frame`: `lidar_top_imu` (the lidar's IMU) since 2026-10, and
+  since 2026-11-25 read with `imu_topic` from the robot model's params file — the README's
+  "Differences from the C++ version" has why.

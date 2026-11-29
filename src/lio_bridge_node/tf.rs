@@ -7,8 +7,9 @@
 //! tick) — both at the latest available time.
 //!
 //! Nothing here touches ROS types — the subscription converts at the boundary — so the whole
-//! module is unit-testable without a ROS environment or the robot. It is the same buffer
-//! syncai_robot_state carries, minus the pose helper that node needs and this one does not.
+//! module is unit-testable without a ROS environment or the robot. syncai_robot_state has a
+//! buffer of the same design, but the two files are maintained apart and have diverged (its yaw
+//! is `tf2::getYaw`'s): a fix in one is not a fix in the other.
 //!
 //! # What this deliberately does not do
 //!
@@ -32,16 +33,12 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use super::geometry::Transform;
+use super::geometry::{NotRigid, Transform};
 
 /// How far up the tree a walk may go before the tree is declared malformed. TF is a tree, so a
 /// real chain is a handful of links; only a publisher that made a frame its own ancestor can
 /// exceed this, and without the bound that walk would not terminate.
 const MAX_CHAIN_DEPTH: usize = 100;
-
-/// How far a quaternion's norm may stray from 1 before the transform is rejected. Same tolerance
-/// tf2's `assertQuaternionValid` uses.
-pub const QUATERNION_NORM_TOLERANCE: f64 = 1e-6;
 
 /// Why a transform was not stored. The caller logs it; the buffer keeps its previous value for
 /// that frame, the same way tf2's `setTransform` returns false and changes nothing.
@@ -58,6 +55,15 @@ pub enum InvalidTransform {
     NotUnitQuaternion,
 }
 
+impl From<NotRigid> for InvalidTransform {
+    fn from(reason: NotRigid) -> Self {
+        match reason {
+            NotRigid::NonFinite => Self::NonFinite,
+            NotRigid::NotUnitQuaternion => Self::NotUnitQuaternion,
+        }
+    }
+}
+
 impl fmt::Display for InvalidTransform {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
@@ -70,13 +76,15 @@ impl fmt::Display for InvalidTransform {
     }
 }
 
+impl std::error::Error for InvalidTransform {}
+
 /// Why a lookup failed. All three mean the same thing to the node — keep waiting — but they say
 /// very different things to whoever reads the log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LookupError {
     /// Nothing has ever been published about this frame. On this stack it is the normal state
-    /// before `syncai_localizer` has been relocalized (`map` has never been mentioned) and before
-    /// `syncai_bringup` is up (`lidar_top_imu` has never been mentioned).
+    /// until `syncai_localizer` is up (`map` has never been mentioned) and until `syncai_bringup`
+    /// is (neither has the lidar frame).
     UnknownFrame(String),
     /// Both frames are known but sit in trees that do not meet — usually a half-built TF graph.
     NotConnected { target: String, source: String },
@@ -97,6 +105,8 @@ impl fmt::Display for LookupError {
         }
     }
 }
+
+impl std::error::Error for LookupError {}
 
 struct Link {
     parent: String,
@@ -127,12 +137,7 @@ impl TfBuffer {
         if parent == child {
             return Err(InvalidTransform::SelfParent);
         }
-        if !transform.is_finite() {
-            return Err(InvalidTransform::NonFinite);
-        }
-        if (transform.rotation.norm() - 1.0).abs() > QUATERNION_NORM_TOLERANCE {
-            return Err(InvalidTransform::NotUnitQuaternion);
-        }
+        transform.check_rigid()?;
 
         self.links.insert(
             child.to_owned(),
@@ -203,6 +208,7 @@ impl TfBuffer {
 mod tests {
     use super::*;
     use crate::lio_bridge_node::geometry::Quaternion;
+    use crate::lio_bridge_node::test_util::assert_close;
     use std::f64::consts::FRAC_PI_2;
 
     fn transform(translation: [f64; 3], yaw: f64) -> Transform {
@@ -210,13 +216,6 @@ mod tests {
             translation,
             rotation: Quaternion::from_yaw(yaw),
         }
-    }
-
-    fn assert_close(actual: f64, expected: f64) {
-        assert!(
-            (actual - expected).abs() < 1e-9,
-            "expected {expected}, got {actual}"
-        );
     }
 
     fn assert_planar_close(actual: Transform, x: f64, y: f64, z: f64, yaw: f64) {
@@ -242,7 +241,7 @@ mod tests {
         );
     }
 
-    /// The real chain on this stack after relocalize: the localizer publishes
+    /// The real chain on this stack: the localizer publishes
     /// map -> pointlio_odom, Point-LIO publishes pointlio_odom -> pointlio_body, and this node
     /// asks for map -> pointlio_odom while a sibling asks for map -> base_link.
     #[test]
@@ -335,8 +334,8 @@ mod tests {
         assert_eq!(buffer.lookup("map", "map").unwrap(), Transform::default());
     }
 
-    /// The pre-relocalize state on the 3D stack: pointlio_odom -> pointlio_body is being
-    /// published, map -> pointlio_odom is not, so `map` has never been mentioned.
+    /// Before the localizer is up: pointlio_odom -> pointlio_body is being published,
+    /// map -> pointlio_odom is not, so `map` has never been mentioned.
     #[test]
     fn an_unseen_frame_is_reported_as_unknown() {
         let mut buffer = TfBuffer::default();
