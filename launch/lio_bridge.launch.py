@@ -145,8 +145,15 @@ def launch_setup(context, *args, **kwargs):
                 # M20's imu), prefixed here like the other frames. Written
                 # into this launch as lidar_top_imu until 2026-11-25.
                 "lidar_frame": f"{robot_id}/{model['lidar_frame']}",
-                "publish_rate": 20.0,
+                # 50, not the node's 20: each tick is carried to now, so
+                # what a consumer reads is as old as the time since the
+                # last tick (30 ms median at 20 Hz on robot01, 2026-11-30).
+                "publish_rate": 50.0,
                 "transform_tolerance": 0.1,
+                # The LIO pose is ~0.13 s old on arrival; carried to now
+                # with the IMU so the controllers steer on where the robot
+                # is. 0 publishes it as it came.
+                "max_extrapolation": 0.35,
             }
         ],
     )
