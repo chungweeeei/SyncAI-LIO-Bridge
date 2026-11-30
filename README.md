@@ -68,8 +68,10 @@ change here.
 | `<map_frame> → <odom_frame>` | TF broadcast on `/tf` | reliable, depth 100 |
 | `odom` | `nav_msgs/Odometry` | reliable, depth 10 |
 
-All three are produced by a single timer at `publish_rate` (20 Hz by default), independent of the
-~10 Hz rate at which LIO actually updates — the timer republishes the latest cached state.
+All three are produced by a single timer at `publish_rate` (50 Hz from the launch, 20 Hz the node's
+default), independent of the
+~10 Hz rate at which LIO actually updates — each tick carries the latest LIO pose from its stamp
+to `now` with the IMU (see "The pose is carried to now").
 
 ### The math
 
@@ -149,6 +151,32 @@ almost instantly and was measured 5.9x noisier than the gyro at standstill (robo
 The twist is what consumers actually use: `syncai_controller`, `syncai_task_runner`'s odom
 smoother and `syncai_robot_state`. None of them read the pose out of this topic.
 
+### The pose is carried to now
+
+A `pointlio/lio_odom` is old when it arrives: its stamp is the end of the scan, and Point-LIO
+publishes it only after the scan merger's hold-back and the filter's work. On robot01's M20
+(2026-11-30, 2 min of A ↔ B goals) it arrived 139 ms after its stamp (p90 235 ms), and this node
+republished it for up to one more tick: the controllers saw the robot 0.18 s late, with a stamp
+that said `now`. An in-place turn at 0.92 rad/s overran its goal heading by 0.26–0.30 rad.
+
+So every tick extrapolates the pose from its stamp to `now` (`extrapolate.rs`): the rotation is
+the integral of the gyro over that interval (all three axes, in the body frame, so a tilted IMU
+turns about its own axis), and the translation is LIO's body-frame velocity, held in the body and
+carried along that rotation (walking while turning traces an arc). Only the odom chain moves; the
+`map → odom` correction comes out the same, because it is computed from the same pose. The odom
+topic's twist is unchanged.
+
+What a consumer reads is then as old as the time since the last tick: at 20 Hz the controller
+saw the pose 36 ms late during a turn (median; 30 ms of it the tick's age), so the launch
+publishes at 50 Hz (2026-11-30). The cost is 2.5x the messages, each a single transform or an
+`Odometry`.
+
+`max_extrapolation` caps the interval: a LIO that stops is carried that far past its last stamp
+and then held, never run away with. `0` publishes the pose as it came. The gyro's bias, which
+Point-LIO estimates and this node does not, is ~0.005 rad/s: under 1 mrad over a tick. The stamps
+of `lio_odom` and the IMU must be on the clock `now` is on, which they are on both robots (the
+IMU's arrive within 2 ms of their stamps); under `use_sim_time` that is `/clock`.
+
 ### Two-stage startup
 
 The node deliberately does **not** wait for localization before publishing the odom chain,
@@ -198,13 +226,14 @@ rather than silently ignored.
 | `odom_frame` | `odom` | `<robot_id>/odom` | |
 | `lidar_frame` | `lidar_top_imu` | `<robot_id>/<the model file's lidar_frame>` | The URDF link of the IMU Point-LIO's body frame is (G23 `lidar_top_imu`, `lidar_top` until 2026-10; M20 `imu`) |
 | `imu_topic` | `livox/imu` | the model file's | `sensor_msgs/Imu` read for the yaw rate; a relative name resolves under `/<robot_id>` |
-| `publish_rate` | `20.0` | `20.0` | Hz; a non-positive or non-finite value falls back to 1 Hz |
+| `publish_rate` | `20.0` | `50.0` | Hz; a non-positive or non-finite value falls back to 1 Hz. 50 in the launch since 2026-11-30 (see "The pose is carried to now") |
 | `transform_tolerance` | `0.1` | `0.1` | Seconds the TF stamp is future-dated; negative / NaN becomes 0 |
+| `max_extrapolation` | `0.35` | `0.35` | Seconds past its stamp the LIO pose is carried with the IMU (see "The pose is carried to now"); clamped to 1.5, negative / NaN becomes 0 = off |
 | `use_sim_time` | — | **`false`** | No `/clock` on the real robot; pass `use_sim_time:=true` only against a simulator |
 
 `transform_tolerance` future-dates the broadcast stamp, the same trick AMCL uses: consumers can
 interpolate up to that far ahead without hitting an extrapolation error, which also bridges the
-gap between LIO's ~10 Hz updates and this node's 20 Hz republishing.
+gap between LIO's ~10 Hz updates and this node's republishing.
 
 Frame names are given the `<robot_id>/` prefix explicitly by the launch file because ROS
 namespaces topics but not TF frame ids; `map` stays plain.
@@ -399,6 +428,10 @@ tick's result that logs and publishes.
   read by the launch (see "Parameters"). The C++ version has one robot's values in its launch and
   the IMU topic in its source; the `imu_topic` parameter, the launch's model lookup and the WARN
   while no IMU sample has arrived are this port's.
+* **The LIO pose is carried from its stamp to `now` with the IMU** (2026-11-30,
+  `max_extrapolation`). The C++ version republishes the newest LIO pose as it came, ~0.13 s old
+  under a stamp of `now`; see "The pose is carried to now". `max_extrapolation: 0` is the C++
+  behaviour. With it the launch's `publish_rate` went from the C++ 20 Hz to 50 Hz.
 * **Log lines carry a `[LioBridge]` / `[Parameters]` prefix**, following the convention of the
   other Rust nodes. The message text after the prefix is the C++ text, so the diagnosis table
   above still greps.

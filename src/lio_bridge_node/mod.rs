@@ -1,5 +1,6 @@
 mod bridge;
 mod convert;
+mod extrapolate;
 mod geometry;
 mod parameters;
 mod state;
@@ -40,8 +41,8 @@ use subscribers::Subscriptions;
 ///
 /// Everything is projected to 2D (x, y, yaw; z / roll / pitch zeroed) before broadcasting so the
 /// planar nav stack never sees a tilted frame. All three outputs are produced by one timer at
-/// `publish_rate`, independent of the ~10 Hz at which LIO actually updates — the timer republishes
-/// the latest cached state.
+/// `publish_rate`, independent of the ~10 Hz at which LIO actually updates — each tick carries the
+/// latest LIO pose from its stamp to `now` with the IMU (`extrapolate.rs`, `max_extrapolation`).
 ///
 /// # Threading
 ///

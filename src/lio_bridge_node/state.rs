@@ -48,7 +48,7 @@ impl LioBridgeData {
         logger: Logger,
     ) -> Self {
         Self {
-            state: BridgeState::new(config.frames),
+            state: BridgeState::new(config.frames, duration_nsec(config.max_extrapolation)),
             imu_topic: config.imu_topic,
             transform_tolerance: config.transform_tolerance,
             odom_publisher,
@@ -61,8 +61,18 @@ impl LioBridgeData {
 
     // --- sample intake, one per subscription -------------------------------------------------
 
-    pub fn accept_lio(&mut self, frame_id: &str, pose: Transform, linear: [f64; 2]) {
-        if self.state.accept_lio(frame_id, pose, linear).is_err() {
+    pub fn accept_lio(
+        &mut self,
+        frame_id: &str,
+        stamp_nsec: i64,
+        pose: Transform,
+        velocity: [f64; 3],
+    ) {
+        if self
+            .state
+            .accept_lio(frame_id, stamp_nsec, pose, velocity)
+            .is_err()
+        {
             log_warn!(
                 self.logger.throttle(LOG_THROTTLE),
                 "[LioBridge] Ignoring a pointlio/lio_odom pose that is not a finite rigid \
@@ -71,8 +81,8 @@ impl LioBridgeData {
         }
     }
 
-    pub fn accept_imu(&mut self, gyro_z: f64) {
-        self.state.accept_imu(gyro_z);
+    pub fn accept_imu(&mut self, stamp_nsec: i64, gyro: [f64; 3]) {
+        self.state.accept_imu(stamp_nsec, gyro);
     }
 
     pub fn accept_transform(&mut self, parent: &str, child: &str, transform: Transform) {
@@ -87,7 +97,7 @@ impl LioBridgeData {
     // --- the tick ------------------------------------------------------------------------------
 
     pub fn on_timer(&mut self) {
-        match self.state.tick() {
+        match self.state.tick(self.clock.now().nsec) {
             Tick::WaitingForLio => {
                 log_info!(
                     self.logger.throttle(LOG_THROTTLE),

@@ -98,6 +98,11 @@ pub(super) fn stamp_of(nsec: i64) -> TimeMsg {
     }
 }
 
+/// The inverse of [`stamp_of`]: a message stamp as the `i64` nanoseconds `Time::nsec` counts in.
+pub(super) fn nsec_of(stamp: &TimeMsg) -> i64 {
+    i64::from(stamp.sec) * 1_000_000_000 + i64::from(stamp.nanosec)
+}
+
 /// A `Duration` as the `i64` nanoseconds `Time::nsec` counts in. Saturates instead of panicking
 /// on a value a `Time` could not hold; the parameter clamp keeps it far from that anyway.
 pub(super) fn duration_nsec(d: Duration) -> i64 {
@@ -189,6 +194,13 @@ mod tests {
         let stamp = stamp_of(1_700_000_000_123_456_789);
         assert_eq!(stamp.sec, 1_700_000_000);
         assert_eq!(stamp.nanosec, 123_456_789);
+    }
+
+    #[test]
+    fn a_stamp_round_trips_through_nanoseconds() {
+        for nsec in [0, 1_700_000_000_123_456_789, -1] {
+            assert_eq!(nsec_of(&stamp_of(nsec)), nsec);
+        }
     }
 
     #[test]

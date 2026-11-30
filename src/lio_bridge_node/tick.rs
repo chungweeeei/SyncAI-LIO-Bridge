@@ -5,6 +5,7 @@
 //! over plain Rust types, so it is unit-tested without a ROS environment or the robot.
 
 use super::bridge;
+use super::extrapolate::{ImuHistory, extrapolate};
 use super::geometry::{NotRigid, Pose2D, Transform};
 use super::tf::{InvalidTransform, LookupError, TfBuffer};
 
@@ -31,8 +32,10 @@ struct LioSample {
     odom_frame: String,
     /// `lio_odom -> lio_body`.
     pose: Transform,
-    /// Body-frame linear velocity (x, y), from LIO's own twist.
-    linear: [f64; 2],
+    /// The header stamp: the end of the scan the pose was fitted to.
+    stamp_nsec: i64,
+    /// Body-frame linear velocity, from LIO's own twist.
+    velocity: [f64; 3],
 }
 
 /// What one tick found, for the caller to log and publish.
@@ -64,21 +67,24 @@ pub struct BridgeState {
     frames: Frames,
     tf: TfBuffer,
     lio: Option<LioSample>,
-    /// Gyro z of the IMU Point-LIO's body frame is. Not LIO's own `twist.angular`, which follows
-    /// the same gyro and is several times noisier (README, "Angular velocity comes from the
-    /// IMU").
-    yaw_rate: Option<f64>,
+    /// The gyro of the IMU Point-LIO's body frame is: the yaw rate, and the rotation the LIO pose
+    /// is carried forward by. Not LIO's own `twist.angular`, which follows the same gyro and is
+    /// several times noisier (README, "Angular velocity comes from the IMU").
+    imu: ImuHistory,
+    /// How far past its stamp the LIO pose may be carried; 0 publishes it as it came.
+    max_extrapolation_nsec: i64,
     /// `base -> lidar`, looked up once: it is a static transform from the URDF.
     base_lidar: Option<Transform>,
 }
 
 impl BridgeState {
-    pub fn new(frames: Frames) -> Self {
+    pub fn new(frames: Frames, max_extrapolation_nsec: i64) -> Self {
         Self {
             frames,
             tf: TfBuffer::default(),
             lio: None,
-            yaw_rate: None,
+            imu: ImuHistory::default(),
+            max_extrapolation_nsec,
             base_lidar: None,
         }
     }
@@ -93,31 +99,38 @@ impl BridgeState {
     pub fn accept_lio(
         &mut self,
         frame_id: &str,
+        stamp_nsec: i64,
         pose: Transform,
-        linear: [f64; 2],
+        velocity: [f64; 3],
     ) -> Result<(), NotRigid> {
         pose.check_rigid()?;
+        if !velocity.iter().all(|v| v.is_finite()) {
+            return Err(NotRigid::NonFinite);
+        }
         match &mut self.lio {
             Some(sample) => {
                 // Reuses the allocation: the frame is the same on every message but the first
                 frame_id.clone_into(&mut sample.odom_frame);
                 sample.pose = pose;
-                sample.linear = linear;
+                sample.stamp_nsec = stamp_nsec;
+                sample.velocity = velocity;
             }
             None => {
                 self.lio = Some(LioSample {
                     odom_frame: frame_id.to_owned(),
                     pose,
-                    linear,
+                    stamp_nsec,
+                    velocity,
                 });
             }
         }
         Ok(())
     }
 
-    /// The latest gyro z. The robot is treated as planar, so that is the yaw rate.
-    pub fn accept_imu(&mut self, gyro_z: f64) {
-        self.yaw_rate = Some(gyro_z);
+    /// One gyro sample. Its z is the yaw rate (the robot is treated as planar); all three turn
+    /// the carried-forward pose.
+    pub fn accept_imu(&mut self, stamp_nsec: i64, gyro: [f64; 3]) {
+        self.imu.push(stamp_nsec, gyro);
     }
 
     /// One transform off `/tf` or `/tf_static`.
@@ -130,7 +143,8 @@ impl BridgeState {
         self.tf.insert(parent, child, transform)
     }
 
-    pub fn tick(&mut self) -> Tick {
+    /// What to publish at `now_nsec`, on the clock the LIO and IMU stamps are on.
+    pub fn tick(&mut self, now_nsec: i64) -> Tick {
         let Some(lio) = &self.lio else {
             return Tick::WaitingForLio;
         };
@@ -146,7 +160,15 @@ impl BridgeState {
             },
         };
 
-        let chain = bridge::odom_to_base(lio.pose, base_lidar);
+        let pose = extrapolate(
+            lio.pose,
+            lio.velocity,
+            lio.stamp_nsec,
+            &self.imu,
+            now_nsec,
+            self.max_extrapolation_nsec,
+        );
+        let chain = bridge::odom_to_base(pose, base_lidar);
         let map_odom = self
             .tf
             .lookup(&self.frames.map, &lio.odom_frame)
@@ -154,8 +176,8 @@ impl BridgeState {
 
         Tick::Odom {
             odom_base: chain.odom_base,
-            linear: lio.linear,
-            yaw_rate: self.yaw_rate,
+            linear: [lio.velocity[0], lio.velocity[1]],
+            yaw_rate: self.imu.newest().map(|gyro| gyro[2]),
             map_odom,
         }
     }
@@ -170,13 +192,21 @@ mod tests {
 
     const LIO_ODOM: &str = "robot/pointlio_odom";
 
+    /// No extrapolation: these tests are about the chain, at the LIO stamp.
     fn state() -> BridgeState {
-        BridgeState::new(Frames {
-            map: "map".into(),
-            odom: "robot/odom".into(),
-            base: "robot/base_link".into(),
-            lidar: "robot/lidar_top_imu".into(),
-        })
+        state_extrapolating(0)
+    }
+
+    fn state_extrapolating(max_nsec: i64) -> BridgeState {
+        BridgeState::new(
+            Frames {
+                map: "map".into(),
+                odom: "robot/odom".into(),
+                base: "robot/base_link".into(),
+                lidar: "robot/lidar_top_imu".into(),
+            },
+            max_nsec,
+        )
     }
 
     /// The mount of the README's "Running it without the robot": the IMU 0.2 m ahead of and
@@ -233,21 +263,21 @@ mod tests {
     #[test]
     fn nothing_goes_out_before_lio_whatever_tf_holds() {
         let mut state = state();
-        assert_eq!(state.tick(), Tick::WaitingForLio);
+        assert_eq!(state.tick(0), Tick::WaitingForLio);
 
         with_mount(&mut state);
         state
             .accept_transform("map", LIO_ODOM, at(10.0, 20.0, FRAC_PI_2))
             .unwrap();
-        state.accept_imu(0.1);
-        assert_eq!(state.tick(), Tick::WaitingForLio);
+        state.accept_imu(0, [0.0, 0.0, 0.1]);
+        assert_eq!(state.tick(0), Tick::WaitingForLio);
     }
 
     #[test]
     fn without_the_mount_extrinsic_not_even_the_odom_chain_goes_out() {
         let mut state = state();
         state
-            .accept_lio(LIO_ODOM, at(1.0, 0.0, 0.0), [0.5, 0.0])
+            .accept_lio(LIO_ODOM, 0, at(1.0, 0.0, 0.0), [0.5, 0.0, 0.0])
             .unwrap();
         // The localizer's transform alone does not help: the base cannot be placed
         state
@@ -255,7 +285,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            state.tick(),
+            state.tick(0),
             Tick::WaitingForExtrinsic(LookupError::UnknownFrame("robot/base_link".into()))
         );
     }
@@ -265,10 +295,10 @@ mod tests {
         let mut state = state();
         with_mount(&mut state);
         state
-            .accept_lio(LIO_ODOM, at(1.0, 0.0, 0.0), [0.5, 0.0])
+            .accept_lio(LIO_ODOM, 0, at(1.0, 0.0, 0.0), [0.5, 0.0, 0.0])
             .unwrap();
 
-        let tick = odom(state.tick());
+        let tick = odom(state.tick(0));
         assert_close(tick.odom_base.x, 1.0 - mount_setback());
         assert_close(tick.odom_base.y, 0.0);
         assert_close(tick.odom_base.yaw, 0.0);
@@ -282,13 +312,13 @@ mod tests {
         let mut state = state();
         with_mount(&mut state);
         state
-            .accept_lio(LIO_ODOM, at(1.0, 0.0, 0.0), [0.5, 0.0])
+            .accept_lio(LIO_ODOM, 0, at(1.0, 0.0, 0.0), [0.5, 0.0, 0.0])
             .unwrap();
         state
             .accept_transform("map", LIO_ODOM, at(10.0, 20.0, FRAC_PI_2))
             .unwrap();
 
-        let tick = odom(state.tick());
+        let tick = odom(state.tick(0));
         // "odom -> base_link reads (0.930, 0, 0)"
         assert!((tick.odom_base.x - 0.930).abs() < 5e-4);
         // "localization bridged: map -> odom = (10.000, 20.000, yaw 1.571)"
@@ -308,15 +338,15 @@ mod tests {
         let mut state = state();
         with_mount(&mut state);
         state
-            .accept_lio(LIO_ODOM, at(1.0, 0.0, 0.0), [0.0, 0.0])
+            .accept_lio(LIO_ODOM, 0, at(1.0, 0.0, 0.0), [0.0, 0.0, 0.0])
             .unwrap();
-        let before = odom(state.tick()).odom_base;
+        let before = odom(state.tick(0)).odom_base;
 
         // A later, different base -> lidar is not read: the first answer is cached
         state
             .accept_transform("robot/base_link", "robot/lidar_top_imu", at(5.0, 5.0, 1.0))
             .unwrap();
-        assert_eq!(odom(state.tick()).odom_base, before);
+        assert_eq!(odom(state.tick(0)).odom_base, before);
     }
 
     /// The `/tf` subscription hears the node's own two broadcasts. They lengthen the chains the
@@ -326,12 +356,12 @@ mod tests {
         let mut state = state();
         with_mount(&mut state);
         state
-            .accept_lio(LIO_ODOM, at(1.0, 0.0, 0.0), [0.0, 0.0])
+            .accept_lio(LIO_ODOM, 0, at(1.0, 0.0, 0.0), [0.0, 0.0, 0.0])
             .unwrap();
         state
             .accept_transform("map", LIO_ODOM, at(10.0, 20.0, FRAC_PI_2))
             .unwrap();
-        let first = state.tick();
+        let first = state.tick(0);
         let heard = odom(first.clone());
 
         state
@@ -344,7 +374,7 @@ mod tests {
         state
             .accept_transform("map", "robot/odom", heard.map_odom.unwrap().to_transform())
             .unwrap();
-        assert_eq!(state.tick(), first);
+        assert_eq!(state.tick(0), first);
     }
 
     #[test]
@@ -356,18 +386,18 @@ mod tests {
         nan.translation[0] = f64::NAN;
         // Refused as the first sample too: there is still nothing to publish
         assert_eq!(
-            state.accept_lio(LIO_ODOM, nan, [1.0, 1.0]),
+            state.accept_lio(LIO_ODOM, 0, nan, [1.0, 1.0, 0.0]),
             Err(NotRigid::NonFinite)
         );
-        assert_eq!(state.tick(), Tick::WaitingForLio);
+        assert_eq!(state.tick(0), Tick::WaitingForLio);
 
         state
-            .accept_lio(LIO_ODOM, at(1.0, 0.0, 0.0), [0.5, 0.0])
+            .accept_lio(LIO_ODOM, 0, at(1.0, 0.0, 0.0), [0.5, 0.0, 0.0])
             .unwrap();
-        let good = state.tick();
+        let good = state.tick(0);
 
         assert_eq!(
-            state.accept_lio("another_frame", nan, [1.0, 1.0]),
+            state.accept_lio("another_frame", 0, nan, [1.0, 1.0, 0.0]),
             Err(NotRigid::NonFinite)
         );
         let zero_quaternion = Transform {
@@ -380,11 +410,11 @@ mod tests {
             },
         };
         assert_eq!(
-            state.accept_lio("another_frame", zero_quaternion, [1.0, 1.0]),
+            state.accept_lio("another_frame", 0, zero_quaternion, [1.0, 1.0, 0.0]),
             Err(NotRigid::NotUnitQuaternion)
         );
         // Pose, velocity and frame are all still the good sample's
-        assert_eq!(state.tick(), good);
+        assert_eq!(state.tick(0), good);
     }
 
     #[test]
@@ -395,23 +425,23 @@ mod tests {
             .accept_transform("map", LIO_ODOM, at(10.0, 20.0, 0.0))
             .unwrap();
         state
-            .accept_lio(LIO_ODOM, at(1.0, 0.0, 0.0), [0.0, 0.0])
+            .accept_lio(LIO_ODOM, 0, at(1.0, 0.0, 0.0), [0.0, 0.0, 0.0])
             .unwrap();
-        assert_close(odom(state.tick()).map_odom.unwrap().x, 10.0);
+        assert_close(odom(state.tick(0)).map_odom.unwrap().x, 10.0);
 
         // Point-LIO comes back under another world_frame: the correction is looked up there
         state
-            .accept_lio("robot/lio_odom", at(1.0, 0.0, 0.0), [0.0, 0.0])
+            .accept_lio("robot/lio_odom", 0, at(1.0, 0.0, 0.0), [0.0, 0.0, 0.0])
             .unwrap();
         assert_eq!(
-            odom(state.tick()).map_odom,
+            odom(state.tick(0)).map_odom,
             Err(LookupError::UnknownFrame("robot/lio_odom".into()))
         );
 
         state
             .accept_transform("map", "robot/lio_odom", at(-3.0, 0.0, 0.0))
             .unwrap();
-        assert_close(odom(state.tick()).map_odom.unwrap().x, -3.0);
+        assert_close(odom(state.tick(0)).map_odom.unwrap().x, -3.0);
     }
 
     #[test]
@@ -419,15 +449,15 @@ mod tests {
         let mut state = state();
         with_mount(&mut state);
         state
-            .accept_lio(LIO_ODOM, at(0.0, 0.0, 0.0), [0.3, -0.1])
+            .accept_lio(LIO_ODOM, 0, at(0.0, 0.0, 0.0), [0.3, -0.1, 0.0])
             .unwrap();
-        let tick = odom(state.tick());
+        let tick = odom(state.tick(0));
         assert_eq!(tick.yaw_rate, None);
         assert_eq!(tick.linear, [0.3, -0.1]);
 
-        state.accept_imu(0.25);
-        state.accept_imu(-0.4);
-        assert_eq!(odom(state.tick()).yaw_rate, Some(-0.4));
+        state.accept_imu(1, [0.0, 0.0, 0.25]);
+        state.accept_imu(2, [0.0, 0.0, -0.4]);
+        assert_eq!(odom(state.tick(0)).yaw_rate, Some(-0.4));
     }
 
     #[test]
@@ -435,12 +465,12 @@ mod tests {
         let mut state = state();
         with_mount(&mut state);
         state
-            .accept_lio(LIO_ODOM, at(1.0, 0.0, 0.0), [0.0, 0.0])
+            .accept_lio(LIO_ODOM, 0, at(1.0, 0.0, 0.0), [0.0, 0.0, 0.0])
             .unwrap();
         state
             .accept_transform("map", LIO_ODOM, at(10.0, 20.0, 0.0))
             .unwrap();
-        let before = state.tick();
+        let before = state.tick(0);
 
         let mut nan = at(0.0, 0.0, 0.0);
         nan.translation[1] = f64::NAN;
@@ -452,6 +482,55 @@ mod tests {
             state.accept_transform("map", "map", at(0.0, 0.0, 0.0)),
             Err(InvalidTransform::SelfParent)
         );
-        assert_eq!(state.tick(), before);
+        assert_eq!(state.tick(0), before);
+    }
+
+    const MS: i64 = 1_000_000;
+
+    /// An in-place turn seen 180 ms after the LIO stamp: odom -> base carries the gyro's turn,
+    /// and map -> odom, the localizer's correction, is the same as without it.
+    #[test]
+    fn the_odom_chain_is_carried_to_now_and_the_correction_is_not() {
+        let mut fresh = state_extrapolating(350 * MS);
+        let mut held = state();
+        for state in [&mut fresh, &mut held] {
+            // A level mount 0.2 m ahead of the base: the turn is about the IMU's z
+            state
+                .accept_transform("robot/base_link", "robot/lidar_top_imu", at(0.2, 0.0, 0.0))
+                .unwrap();
+            state
+                .accept_lio(LIO_ODOM, 1000 * MS, at(1.0, 0.0, 0.0), [0.0; 3])
+                .unwrap();
+            state
+                .accept_transform("map", LIO_ODOM, at(10.0, 20.0, FRAC_PI_2))
+                .unwrap();
+            let mut t = 900;
+            while t <= 1180 {
+                state.accept_imu(t * MS, [0.0, 0.0, 0.92]);
+                t += 5;
+            }
+        }
+        let fresh = odom(fresh.tick(1180 * MS));
+        let held = odom(held.tick(1180 * MS));
+        let turned = fresh.odom_base.yaw - held.odom_base.yaw;
+        assert!((turned - 0.92 * 0.18).abs() < 1e-9, "turned {turned}");
+        let (a, b) = (fresh.map_odom.unwrap(), held.map_odom.unwrap());
+        assert!((a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9);
+        assert!((a.yaw - b.yaw).abs() < 1e-9);
+    }
+
+    /// LIO stops: the pose is carried no further than the horizon past its last stamp.
+    #[test]
+    fn a_stalled_lio_is_carried_no_further_than_the_horizon() {
+        let mut state = state_extrapolating(300 * MS);
+        state
+            .accept_transform("robot/base_link", "robot/lidar_top_imu", at(0.0, 0.0, 0.0))
+            .unwrap();
+        state
+            .accept_lio(LIO_ODOM, 0, at(0.0, 0.0, 0.0), [1.0, 0.0, 0.0])
+            .unwrap();
+        state.accept_imu(0, [0.0, 0.0, 0.0]);
+        let tick = odom(state.tick(5000 * MS));
+        assert!((tick.odom_base.x - 0.3).abs() < 1e-9);
     }
 }

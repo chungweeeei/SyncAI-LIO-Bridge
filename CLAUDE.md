@@ -3,7 +3,8 @@
 The ROS 2 package `syncai_lio_bridge`, written in Rust (`rclrs` 0.8): the robot's only odometry
 source and its localization provider. It turns the Point-LIO chain (`map → pointlio_odom →
 pointlio_body`) into the planar `odom → base_link` TF, the `odom` topic and the AMCL-style
-`map → odom` correction, all at 20 Hz. It is a port of the C++ / rclcpp `syncai_lio_bridge` the
+`map → odom` correction, at the launch's 50 Hz (the node's default is 20), each tick carrying the
+LIO pose from its stamp to now with the IMU. It is a port of the C++ / rclcpp `syncai_lio_bridge` the
 Workspace carried before this repo took its place there, and **its external interface must stay
 that node's** (node name and executable `lio_bridge_node`, `lio_bridge.launch.py`, parameter
 names, topics, frames, message types, QoS, and the text of its log lines): the whole nav stack
@@ -146,6 +147,7 @@ lookup's answer; `tf.rs` has a test for exactly that.
 - Commits use Conventional Commits (`.github/prompt/copilot-commit-message-instructions.md`), in
   English.
 - The launch file reads `robot_id` as the C++ package's does (a change to that belongs in both)
-  and differs from it in `lidar_frame`: `lidar_top_imu` (the lidar's IMU) since 2026-10, and
+  and differs from it in `publish_rate` (50, with `max_extrapolation`, 2026-11-30) and in
+  `lidar_frame`: `lidar_top_imu` (the lidar's IMU) since 2026-10, and
   since 2026-11-25 read with `imu_topic` from the robot model's params file — the README's
   "Differences from the C++ version" has why.

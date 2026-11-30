@@ -17,6 +17,10 @@ const MAX_PERIOD: Duration = Duration::from_secs(3600);
 const DEFAULT_PUBLISH_RATE_HZ: f64 = 20.0;
 /// The code default, and what the launch file passes too.
 const DEFAULT_TRANSFORM_TOLERANCE_S: f64 = 0.1;
+/// Over the ~0.13 s (p90 0.24 s) a lio_odom is old on arrival on robot01's M20, plus one tick.
+const DEFAULT_MAX_EXTRAPOLATION_S: f64 = 0.35;
+/// Inside the IMU history `extrapolate.rs` keeps (2 s).
+const MAX_EXTRAPOLATION: Duration = Duration::from_millis(1500);
 
 /// Hz -> timer period.
 ///
@@ -56,6 +60,18 @@ fn tolerance_from_seconds(seconds: f64) -> Option<Duration> {
     ))
 }
 
+/// Seconds -> how far past its stamp the LIO pose may be carried, or `None` when the value cannot
+/// be one. Clamped to [`MAX_EXTRAPOLATION`]; 0 turns the extrapolation off.
+#[must_use]
+fn extrapolation_from_seconds(seconds: f64) -> Option<Duration> {
+    if !(seconds >= 0.0 && seconds.is_finite()) {
+        return None;
+    }
+    Some(Duration::from_secs_f64(
+        seconds.min(MAX_EXTRAPOLATION.as_secs_f64()),
+    ))
+}
+
 /// The effective values the node runs on, after clamping and validation.
 ///
 /// Held as plain owned values rather than read through the parameter handles on every tick: they
@@ -70,8 +86,11 @@ pub struct Config {
     pub publish_period: Duration,
     /// How far ahead of `now` every TF stamp is dated, the same trick AMCL uses: consumers can
     /// interpolate up to that far ahead without hitting an extrapolation error, which also
-    /// bridges the gap between LIO's ~10 Hz updates and this node's 20 Hz republishing.
+    /// bridges the gap between LIO's ~10 Hz updates and this node's republishing.
     pub transform_tolerance: Duration,
+    /// How far past its stamp the LIO pose is carried with the IMU before it is published (the
+    /// pose is ~0.13 s old on arrival; README, "The pose is carried to now").
+    pub max_extrapolation: Duration,
 }
 
 /// The node's parameters, all of them load-time only.
@@ -93,6 +112,7 @@ pub struct Parameters {
     _imu_topic: ReadOnlyParameter<Arc<str>>,
     _publish_rate: ReadOnlyParameter<f64>,
     _transform_tolerance: ReadOnlyParameter<f64>,
+    _max_extrapolation: ReadOnlyParameter<f64>,
 }
 
 impl Parameters {
@@ -146,6 +166,22 @@ impl Parameters {
             "seconds the broadcast TF stamps are future-dated by",
         )?;
 
+        let max_extrapolation = number(
+            "max_extrapolation",
+            DEFAULT_MAX_EXTRAPOLATION_S,
+            "seconds past its stamp the LIO pose may be carried forward with the IMU; 0 = off",
+        )?;
+        let extrapolation =
+            extrapolation_from_seconds(max_extrapolation.get()).unwrap_or_else(|| {
+                log_error!(
+                    node.logger(),
+                    "[Parameters] max_extrapolation must be a finite, non-negative number of \
+                     seconds, got {}; publishing the LIO pose as it came instead",
+                    max_extrapolation.get(),
+                );
+                Duration::ZERO
+            });
+
         let tolerance = tolerance_from_seconds(transform_tolerance.get()).unwrap_or_else(|| {
             log_error!(
                 node.logger(),
@@ -166,6 +202,7 @@ impl Parameters {
             imu_topic: imu_topic.get().to_string(),
             publish_period: period_from_rate(publish_rate.get()),
             transform_tolerance: tolerance,
+            max_extrapolation: extrapolation,
         };
 
         log_info!(
@@ -187,6 +224,11 @@ impl Parameters {
             config.publish_period,
             config.transform_tolerance,
         );
+        log_info!(
+            node.logger(),
+            "[Parameters] LIO pose carried up to {:?} past its stamp with the IMU",
+            config.max_extrapolation,
+        );
 
         Ok((
             Self {
@@ -197,6 +239,7 @@ impl Parameters {
                 _imu_topic: imu_topic,
                 _publish_rate: publish_rate,
                 _transform_tolerance: transform_tolerance,
+                _max_extrapolation: max_extrapolation,
             },
             config,
         ))
@@ -242,6 +285,18 @@ mod tests {
         );
         assert_eq!(tolerance_from_seconds(0.0), Some(Duration::ZERO));
         assert_eq!(tolerance_from_seconds(1e12), Some(MAX_PERIOD));
+    }
+
+    #[test]
+    fn an_extrapolation_is_clamped_and_an_unusable_one_reported() {
+        assert_eq!(
+            extrapolation_from_seconds(0.35),
+            Some(Duration::from_millis(350))
+        );
+        assert_eq!(extrapolation_from_seconds(0.0), Some(Duration::ZERO));
+        assert_eq!(extrapolation_from_seconds(10.0), Some(MAX_EXTRAPOLATION));
+        assert_eq!(extrapolation_from_seconds(-0.1), None);
+        assert_eq!(extrapolation_from_seconds(f64::NAN), None);
     }
 
     #[test]

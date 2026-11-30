@@ -18,7 +18,7 @@ use ros_env::nav_msgs::msg::Odometry;
 use ros_env::sensor_msgs::msg::Imu;
 use ros_env::tf2_msgs::msg::TFMessage;
 
-use super::convert::strip_leading_slash;
+use super::convert::{nsec_of, strip_leading_slash};
 use super::geometry::Transform;
 use super::state::LioBridgeData;
 
@@ -43,10 +43,12 @@ impl Subscriptions {
             _lio: worker.create_subscription(
                 "pointlio/lio_odom".sensor_data_qos(),
                 |data: &mut LioBridgeData, msg: Odometry| {
+                    let v = &msg.twist.twist.linear;
                     data.accept_lio(
                         strip_leading_slash(&msg.header.frame_id),
+                        nsec_of(&msg.header.stamp),
                         Transform::from(&msg.pose.pose),
-                        [msg.twist.twist.linear.x, msg.twist.twist.linear.y],
+                        [v.x, v.y, v.z],
                     );
                 },
             )?,
@@ -57,7 +59,8 @@ impl Subscriptions {
             _imu: worker.create_subscription(
                 imu_topic.sensor_data_qos(),
                 |data: &mut LioBridgeData, msg: Imu| {
-                    data.accept_imu(msg.angular_velocity.z);
+                    let w = &msg.angular_velocity;
+                    data.accept_imu(nsec_of(&msg.header.stamp), [w.x, w.y, w.z]);
                 },
             )?,
 
