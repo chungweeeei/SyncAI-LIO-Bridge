@@ -208,6 +208,12 @@ SyncAI-Robot-State and SyncAI-Robot-Driver-Manager have:
 |---|---|---|
 | `params/models/g23.yaml` | `lidar_top_imu` (the MID360's own IMU, under `lidar_top` in `G23.urdf`) | `livox/imu` (relative, the Livox driver's) |
 | `params/models/m20.yaml` | `imu` (the body IMU in `M20.urdf`) | `/IMU` (absolute: the vendor stack's, published with no namespace) |
+| `params/models/m20/seyond.yaml` | `seyond1_imu` (seyond1's IMU, published by seyond_lidar_driver's launch) | `iv_imu1` (relative, the Seyond driver's) |
+
+The last is a **lidar source**: with `[sensor.lidar] source: seyond` in the INI the launch lays
+`params/models/<robot_model>/<source>.yaml` over the model's file, key by key, and refuses to start
+without it -- the M20's two Seyond lidars with seyond1's IMU in place of the RoboSense and `/IMU`,
+which makes that IMU Point-LIO's body frame.
 
 Both were written into the launch file and `subscribers.rs` for the G23 until then. On an M20 —
 whose URDF has no `lidar_top_imu`, and whose IMU is not on `livox/imu` — the node waited for its

@@ -81,46 +81,65 @@ def read_system(config_path: str) -> tuple[str, str]:
     return robot_id, model
 
 
-def model_params(model: str) -> tuple[str, dict]:
-    """params/models/<model>.yaml in this package's share, and its parameters.
+def read_lidar_source(config_path: str) -> str:
+    """[sensor.lidar] source: empty is the model's own lidar, anything else
+    names params/models/<model>/<source>.yaml, laid over the model's file."""
+    config = configparser.ConfigParser()
+    config.read(config_path)
+    return config.get("sensor.lidar", "source", fallback="").strip().lower()
 
-    Raises when the file is missing, unreadable, or leaves one of MODEL_KEYS
-    out or empty. A new model's file needs a colcon build of this package
-    before a launch finds it.
-    """
-    path = os.path.join(
-        get_package_share_directory("syncai_lio_bridge"), "params", "models", f"{model}.yaml"
-    )
+
+def read_params(path: str, what: str) -> dict:
     if not os.path.isfile(path):
         raise RuntimeError(
-            f"robot_model '{model}' has no params/models/{model}.yaml in syncai_lio_bridge; "
-            "add one (see params/models/g23.yaml) and rebuild, or fix [system] robot_model"
+            f"{what} has no {os.path.relpath(path, share())} in syncai_lio_bridge; "
+            "add one (see params/models/g23.yaml) and rebuild, or fix the INI"
         )
     try:
         with open(path, encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
-        params = (data.get("/**") or {}).get("ros__parameters") or {}
+        return (data.get("/**") or {}).get("ros__parameters") or {}
     except (OSError, yaml.YAMLError, AttributeError) as e:
-        raise RuntimeError(f"robot_model '{model}': '{path}' is unreadable ({e})") from e
+        raise RuntimeError(f"{what}: '{path}' is unreadable ({e})") from e
+
+
+def share() -> str:
+    return get_package_share_directory("syncai_lio_bridge")
+
+
+def model_params(model: str, source: str) -> tuple[list, dict]:
+    """The model's params file (and the lidar source's over it) and their
+    merged parameters.
+
+    Raises when a file is missing, unreadable, or the two leave one of
+    MODEL_KEYS out or empty. A new file needs a colcon build of this package
+    before a launch finds it.
+    """
+    models = os.path.join(share(), "params", "models")
+    files = [os.path.join(models, f"{model}.yaml")]
+    params = read_params(files[0], f"robot_model '{model}'")
+    if source:
+        files.append(os.path.join(models, model, f"{source}.yaml"))
+        params.update(read_params(files[1], f"robot_model '{model}', lidar source '{source}'"))
     # Empty counts as missing, unlike syncai_robot_state's optional topics:
     # this node cannot run without either.
     missing = [k for k in MODEL_KEYS if not params.get(k)]
     if missing:
         raise RuntimeError(
-            f"robot_model '{model}': '{path}' leaves {missing} unset under /** "
+            f"robot_model '{model}': {files} leave {missing} unset under /** "
             "(the code defaults are the G23's)"
         )
     logger.info(
-        f"robot_model '{model}': {path} (lidar_frame '{params['lidar_frame']}', "
+        f"robot_model '{model}': {files} (lidar_frame '{params['lidar_frame']}', "
         f"imu_topic '{params['imu_topic']}')"
     )
-    return path, params
+    return files, params
 
 
 def launch_setup(context, *args, **kwargs):
     config_path = LaunchConfiguration("system_config").perform(context)
     robot_id, robot_model = read_system(config_path)
-    model_file, model = model_params(robot_model)
+    model_files, model = model_params(robot_model, read_lidar_source(config_path))
 
     use_sim_time = LaunchConfiguration("use_sim_time").perform(context) == "true"
 
@@ -130,11 +149,11 @@ def launch_setup(context, *args, **kwargs):
         name="lio_bridge_node",
         namespace=robot_id,
         output="screen",
-        # The model's file first, then the inline dict, so a later entry wins
-        # key by key: the file gives imu_topic, and its lidar_frame is the
-        # bare link name the dict prefixes.
+        # The model's file (and the lidar source's) first, then the inline
+        # dict, so a later entry wins key by key: the files give imu_topic,
+        # and their lidar_frame is the bare frame name the dict prefixes.
         parameters=[
-            model_file,
+            *model_files,
             {
                 "use_sim_time": use_sim_time,
                 "map_frame": "map",

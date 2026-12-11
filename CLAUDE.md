@@ -24,7 +24,8 @@ docker-compose or `interface.repos`: the node uses only standard message package
 file passes every parameter inline but the two that differ between robot models, `lidar_frame`
 and `imu_topic`, which are in `params/models/<robot_model>.yaml` (`g23`, `m20`; 2026-11-25, bare
 `/**` key) and picked by the system INI's `[system] robot_model`; the launch refuses a model with
-no file. A new robot model is a file there, not an edit to the launch or to `subscribers.rs`.
+no file. A new robot model is a file there, not an edit to the launch or to `subscribers.rs`. A lidar source (`[sensor.lidar] source`, e.g. the M20's `seyond`) is
+`params/models/<robot_model>/<source>.yaml`, laid over the model's file; also refused when missing.
 
 ## Build and test
 
