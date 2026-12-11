@@ -1,0 +1,14 @@
+# Over params/models/m20.yaml when the system INI has [sensor.lidar] source: seyond -- the two
+# Seyond lidars with seyond1's IMU in place of the vendor's RoboSense and /IMU.
+#
+# Bare /** key: rclrs does not expand /**/lio_bridge_node.
+/**:
+  ros__parameters:
+    # seyond1's IMU, which Point-LIO's body frame is with this source: seyond_lidar_driver's
+    # start_2lidar.launch.py publishes it under seyond1 (lidar_link -> seyond1 -> seyond1_imu).
+    # It sits upright and faces backwards (rpy ~ 0, 0, pi on base_link), so gyro z is still the
+    # yaw rate. The launch prefixes it with <robot_id>/.
+    lidar_frame: "seyond1_imu"
+
+    # The driver's, in this robot's namespace; on the lidars' gPTP clock, as their clouds are.
+    imu_topic: "iv_imu1"
