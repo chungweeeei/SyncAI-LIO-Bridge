@@ -67,8 +67,13 @@ change here.
 | `<odom_frame> → <base_frame>` | TF broadcast on `/tf` | reliable, depth 100 |
 | `<map_frame> → <odom_frame>` | TF broadcast on `/tf` | reliable, depth 100 |
 | `odom` | `nav_msgs/Odometry` | reliable, depth 10 |
+| `odom_low_rate` | `nav_msgs/Odometry`, the same messages thinned to 20 Hz | reliable, depth 10 |
 
-All three are produced by a single timer at `publish_rate` (50 Hz from the launch, 20 Hz the node's
+`odom_low_rate` is for the consumers that only show the pose (the backend's console, which
+deserialises every message in Python): every tick that falls due on a 50 ms period, so 40 / 60 ms
+apart at the launch's 50 Hz and every tick at 20 Hz or below.
+
+All of them are produced by a single timer at `publish_rate` (50 Hz from the launch, 20 Hz the node's
 default), independent of the
 ~10 Hz rate at which LIO actually updates — each tick carries the latest LIO pose from its stamp
 to `now` with the IMU (see "The pose is carried to now").
@@ -398,6 +403,9 @@ tick's result that logs and publishes.
   * The transform arithmetic (`tf2::Transform`, `tf2::Quaternion`, `tf2::Matrix3x3`) is
     reimplemented in `src/lio_bridge_node/geometry.rs`. The yaw is `atan2(R[1][0], R[0][0])`,
     the same formula the C++ `project_2d()` reads off the matrix — not `tf2::getYaw`.
+* **`odom_low_rate` is new.** The C++ version published `odom` only. The added topic is the same
+  message, thinned to 20 Hz, for syncai_backend (as syncai_driver_manager's
+  `motor_states_low_rate`); `odom` itself is unchanged.
 * **A malformed `pointlio/lio_odom` pose is dropped, not cached.** A pose with a NaN or a non-unit
   quaternion keeps the previous pose and logs a throttled warning. The C++ would compose it and
   broadcast a NaN transform, which every tf2 consumer then rejects with a less useful message. The
