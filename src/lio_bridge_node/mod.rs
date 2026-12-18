@@ -74,6 +74,10 @@ impl LioBridgeNode {
         // SensorData (best-effort) subscribers of robot_state and the reliable nav odom
         // subscribers match it; a best-effort publisher would satisfy only the former.
         let odom_publisher: Publisher<Odometry> = node.create_publisher("odom".keep_last(10))?;
+        // `odom` thinned to 20 Hz for the consumers that only show the pose (the backend's
+        // console), with the same QoS, so a subscriber moves over by changing only the name.
+        let odom_low_rate_publisher: Publisher<Odometry> =
+            node.create_publisher("odom_low_rate".keep_last(10))?;
         // The TransformBroadcaster of this port. tf2_ros's own broadcaster QoS: reliable, depth
         // 100, volatile. Absolute, because TF is global.
         let tf_publisher: Publisher<TFMessage> = node.create_publisher("/tf".keep_last(100))?;
@@ -81,6 +85,7 @@ impl LioBridgeNode {
         let worker = node.create_worker(LioBridgeData::new(
             config,
             odom_publisher,
+            odom_low_rate_publisher,
             tf_publisher,
             node.get_clock(),
             node.logger().clone(),
