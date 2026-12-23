@@ -218,7 +218,7 @@ SyncAI-Robot-State and SyncAI-Robot-Driver-Manager have:
 The last is a **lidar source**: with `[sensor.lidar] source: seyond` in the INI the launch lays
 `params/models/<robot_model>/<source>.yaml` over the model's file, key by key, and refuses to start
 without it -- the M20's two Seyond lidars with seyond1's IMU in place of the RoboSense and `/IMU`,
-which makes that IMU Point-LIO's body frame.
+which makes that IMU Point-LIO's body frame. `mid360`, `mid360s` and `robosense` are the models' own lidars and add nothing.
 
 Both were written into the launch file and `subscribers.rs` for the G23 until then. On an M20 —
 whose URDF has no `lidar_top_imu`, and whose IMU is not on `livox/imu` — the node waited for its
