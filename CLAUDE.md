@@ -2,31 +2,30 @@
 
 The ROS 2 package `syncai_lio_bridge`, written in Rust (`rclrs` 0.8): the robot's only odometry
 source and its localization provider. It turns the Point-LIO chain (`map → pointlio_odom →
-pointlio_body`) into the planar `odom → base_link` TF, the `odom` topic and the AMCL-style
-`map → odom` correction, at the launch's 50 Hz (the node's default is 20), each tick carrying the
-LIO pose from its stamp to now with the IMU. It is a port of the C++ / rclcpp `syncai_lio_bridge` the
-Workspace carried before this repo took its place there, and **its external interface must stay
-that node's** (node name and executable `lio_bridge_node`, `lio_bridge.launch.py`, parameter
-names, topics, frames, message types, QoS, and the text of its log lines): the whole nav stack
-depends on it. The C++ source is in the Workspace's git history only (tracked there until its
-commit `0ee6788`, 2026-10-04), so the README is the description of the node's behaviour; its
-"Differences from the C++ version" lists every knowing deviation and must stay complete.
+pointlio_body`) into the planar `odom → base_link` TF, the `odom` / `odom_low_rate` topics and the
+AMCL-style `map → odom` correction, at the launch's 50 Hz (the node's default is 20), each tick
+carrying the LIO pose from its stamp to now with the IMU. `README.md` describes the behaviour.
 
-Its siblings are SyncAI-Robot-State and SyncAI-Robot-Driver-Manager (also Rust/rclrs), whose
-layout and conventions this repo copies. SyncAI-Robot-State has a `tf.rs` of the same design, but
-the two are maintained apart and have diverged (it keeps `Quaternion` / `Transform` inside it,
-and its yaw is `tf2::getYaw`'s): edit this one freely, and do not expect a fix to carry over.
+It is a port of a C++ node (Workspace git history, until its commit `0ee6788`), and **its external
+interface must stay that node's**: node name and executable `lio_bridge_node`,
+`lio_bridge.launch.py`, parameter names, topics, frames, message types, QoS, and the text of its log
+lines. The whole nav stack depends on it. The README's "Differences from the C++ version" lists
+every knowing deviation and must stay complete.
 
-**The repo root is the package itself** (`package.xml` and `Cargo.toml` are at the root); the
-Workspace pulls it into `src/syncai_lio_bridge` with vcstool (replacing the C++ version).
-`.devcontainer/` is only for developing this repo on its own. There is no Makefile,
-docker-compose or `interface.repos`: the node uses only standard message packages. The launch
-file passes every parameter inline but the two that differ between robot models, `lidar_frame`
-and `imu_topic`, which are in `params/models/<robot_model>.yaml` (`g23`, `m20`; 2026-11-25, bare
-`/**` key) and picked by the system INI's `[system] robot_model`; the launch refuses a model with
-no file. A new robot model is a file there, not an edit to the launch or to `subscribers.rs`. A lidar source (`[sensor.lidar] source`, e.g. the M20's `seyond`) is
-`params/models/<robot_model>/<source>.yaml`, laid over the model's file; also refused when missing
-(a model's own lidar, `OWN_LIDARS` in the launch, has none).
+SyncAI-Robot-State and SyncAI-Robot-Driver-Manager are its Rust siblings, with the same layout and
+conventions. SyncAI-Robot-State has a `tf.rs` of the same design, but the two have diverged: a fix
+in one does not carry over.
+
+**The repo root is the package itself**; the Workspace pulls it into `src/syncai_lio_bridge` with
+vcstool. `.devcontainer/` is only for developing this repo on its own. There is no Makefile,
+docker-compose or `interface.repos`: the node uses only standard message packages.
+
+**What differs between robots is a params file, not code**: `lidar_frame` and `imu_topic` are in
+`params/models/<robot_model>.yaml` (`[system] robot_model` in the system INI), with
+`params/models/<robot_model>/<source>.yaml` laid over it for a lidar source (`[sensor.lidar] source`,
+e.g. the M20's `seyond`). A model's own lidar has no such file: it is listed in `OWN_LIDARS` in the
+launch, a list the Workspace's launches copy — change them together. The launch refuses a missing
+file. Everything else it passes inline.
 
 ## Build and test
 
@@ -54,9 +53,10 @@ docker exec syncai-lio-bridge bash -lc 'cd /workspace/src/syncai_lio_bridge && c
 - CI (`.github/workflows/ci.yml`) runs the same commands: `cargo fmt --check` on the bare runner,
   and `.github/scripts/ci.sh` (colcon build, `clippy -- -D warnings`, test) inside the Dev
   Container image built from `.devcontainer/Dockerfile`. Keep the script and this list in step.
-- Without the Dev Container, any image that carries the ros2_rust underlay works the same way:
-  mount an empty directory at `/workspace` and this repo at `/workspace/src/syncai_lio_bridge`,
-  then run `bash /workspace/src/syncai_lio_bridge/.github/scripts/ci.sh`.
+- Without the Dev Container, any image that carries the ros2_rust underlay works the same way (the
+  Workspace's does): mount an empty directory at `/workspace` and this repo at
+  `/workspace/src/syncai_lio_bridge`, source `/opt/ros/humble` and the underlay, run
+  `rustup component add clippy` if the image lacks it, then `.github/scripts/ci.sh`.
 
 ### Killing a test node
 
@@ -81,21 +81,25 @@ shared with the vendor's stack.
 
 | File | Responsibility |
 | --- | --- |
-| `mod.rs` | Wiring: parameters → the two publishers → one worker → four subscriptions + one timer |
-| `parameters.rs` | The seven load-time parameters (all read-only), Hz -> period, seconds -> tolerance |
+| `mod.rs` | Wiring: parameters → the three publishers → one worker → four subscriptions + one timer |
+| `parameters.rs` | The eight load-time parameters (all read-only) and their validation: Hz -> period, seconds -> `Duration` |
 | `state.rs` | The worker payload, I/O only: feeds samples to `BridgeState`, and `on_timer` is an exhaustive `match` on its `Tick` that logs and publishes |
 | `subscribers.rs` | The four subscriptions and their QoS |
 | `convert.rs` | The message boundary in both directions, as `From` impls (`geometry_msgs` <-> `geometry`), plus the stamp and frame-id helpers; unit-tested |
 | `tick.rs` | **Pure** `BridgeState` (the samples, the TF buffer, the cached extrinsic) and `tick()`, which decides what a tick publishes: the startup order lives here; unit-tested |
+| `extrapolate.rs` | **Pure** `ImuHistory` and `extrapolate()`: the LIO pose carried from its stamp to now by the gyro and LIO's velocity; unit-tested |
+| `low_rate.rs` | **Pure** `LowRate`: which ticks go out on `odom_low_rate` too, on steady time; unit-tested |
 | `geometry.rs` | **Pure** `Quaternion` / `Transform` / `Pose2D`, the `tf2` arithmetic, and `check_rigid()`; unit-tested |
 | `tf.rs` | **Pure** TF buffer + lookup replacing `tf2_ros`; no ROS types, all unit-tested |
 | `bridge.rs` | **Pure** `odom_to_base` and `map_to_odom`, the two formulas in the README; unit-tested |
 | `test_util.rs` | `cfg(test)`: `assert_close` and `pitch`, shared by the test modules |
 
-New logic that can be expressed over plain Rust types goes in `geometry.rs` / `tf.rs` /
-`bridge.rs` / `tick.rs` with unit tests; a conversion to or from a message goes in `convert.rs`,
+New logic that can be expressed over plain Rust types goes in one of the pure modules with unit
+tests; a conversion to or from a message goes in `convert.rs`,
 once. `state.rs` should stay a place where nothing is decided: a new condition on what gets
-published is a `Tick` variant or field, with a test, not an `if` between two publishes. A
+published is a `Tick` variant or an `OdomTick` field, with a test, not an `if` between two
+publishes (`LowRate`, which runs on steady time and not the stamps' clock, is the one decision
+outside `tick()`). A
 transform read off a message goes through `Transform::check_rigid()` before it is composed.
 
 **Threading:** everything runs on ONE rclrs `Worker`, which is why there is no mutex anywhere.
@@ -108,6 +112,8 @@ lookup's answer; `tf.rs` has a test for exactly that.
 
 ## rclrs pitfalls (all hit in practice, here or in the sibling repos)
 
+- **The executor comes before the node**: `Context::default_from_env()?.create_basic_executor()`,
+  then `executor.create_node(..)`.
 - **Worker = callback group**: callbacks from `node.create_*` all queue on the executor's single
   thread; callbacks from `worker.create_*` run on that worker's own thread. The callback shape is
   `FnMut(&mut Payload, Msg)`.
@@ -136,7 +142,7 @@ lookup's answer; `tf.rs` has a test for exactly that.
 - **`tf2_msgs` comes from the apt deb, not the underlay.** The official `ros-humble-*` interface
   debs ship generated Rust bindings at `share/<pkg>/rust`, and `tf2_msgs` is the one message
   package this node uses that the ros2_rust underlay does not rebuild and shadow.
-- `launch/` is installed to share via `[package.metadata.ros] install_to_share` in `Cargo.toml`.
+- `launch/` and `params/` are installed to share via `[package.metadata.ros] install_to_share` in `Cargo.toml`.
 
 ## Conventions
 
@@ -148,8 +154,3 @@ lookup's answer; `tf.rs` has a test for exactly that.
   `unsafe_code = "forbid"` and `clippy::all`.
 - Commits use Conventional Commits (`.github/prompt/copilot-commit-message-instructions.md`), in
   English.
-- The launch file reads `robot_id` as the C++ package's does (a change to that belongs in both)
-  and differs from it in `publish_rate` (50, with `max_extrapolation`, 2026-11-30) and in
-  `lidar_frame`: `lidar_top_imu` (the lidar's IMU) since 2026-10, and
-  since 2026-11-25 read with `imu_topic` from the robot model's params file — the README's
-  "Differences from the C++ version" has why.
