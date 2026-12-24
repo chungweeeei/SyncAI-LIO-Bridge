@@ -13,7 +13,7 @@ use super::tick::Frames;
 const MIN_PERIOD: Duration = Duration::from_millis(1);
 const MAX_PERIOD: Duration = Duration::from_secs(3600);
 
-/// The code default, and what the launch file passes too.
+/// The C++ version's rate. The launch file passes 50 (README, "The pose is carried to now").
 const DEFAULT_PUBLISH_RATE_HZ: f64 = 20.0;
 /// The code default, and what the launch file passes too.
 const DEFAULT_TRANSFORM_TOLERANCE_S: f64 = 0.1;
@@ -43,33 +43,13 @@ fn period_from_rate(rate_hz: f64) -> Duration {
     Duration::from_secs_f64(seconds.clamp(MIN_PERIOD.as_secs_f64(), MAX_PERIOD.as_secs_f64()))
 }
 
-/// Seconds -> the `Duration` the TF stamps are future-dated by, or `None` when the value cannot
-/// be one.
-///
-/// **Difference from the C++ version:** `rclcpp::Duration::from_seconds` accepts a negative
-/// tolerance and back-dates the stamp; a `Duration` cannot be negative. A negative, NaN or
-/// infinite value is therefore reported to the caller (who logs it) and replaced with 0 — the
-/// stamp is then simply `now`, which is what a nav stack sees from any plain odometry source.
+/// Seconds -> a `Duration` of at most `max`, or `None` when the value cannot be one: negative, NaN
+/// or infinite. The caller logs that and runs on 0.
 #[must_use]
-fn tolerance_from_seconds(seconds: f64) -> Option<Duration> {
-    if !(seconds >= 0.0 && seconds.is_finite()) {
-        return None;
-    }
-    Some(Duration::from_secs_f64(
-        seconds.min(MAX_PERIOD.as_secs_f64()),
-    ))
-}
-
-/// Seconds -> how far past its stamp the LIO pose may be carried, or `None` when the value cannot
-/// be one. Clamped to [`MAX_EXTRAPOLATION`]; 0 turns the extrapolation off.
-#[must_use]
-fn extrapolation_from_seconds(seconds: f64) -> Option<Duration> {
-    if !(seconds >= 0.0 && seconds.is_finite()) {
-        return None;
-    }
-    Some(Duration::from_secs_f64(
-        seconds.min(MAX_EXTRAPOLATION.as_secs_f64()),
-    ))
+fn duration_from_seconds(seconds: f64, max: Duration) -> Option<Duration> {
+    // `from_secs_f64` panics on what this refuses, and on a value too big for a Duration
+    (seconds >= 0.0 && seconds.is_finite())
+        .then(|| Duration::from_secs_f64(seconds.min(max.as_secs_f64())))
 }
 
 /// The effective values the node runs on, after clamping and validation.
@@ -78,7 +58,7 @@ fn extrapolation_from_seconds(seconds: f64) -> Option<Duration> {
 /// cannot change (see [`Parameters`]).
 pub struct Config {
     pub frames: Frames,
-    /// Where the samples of the IMU `frames.lidar` names are, for the yaw rate: relative
+    /// The topic of the IMU `frames.lidar` names, for the yaw rate and the carried pose: relative
     /// (`livox/imu`, under `/<robot_id>`) for the G23's Livox driver, absolute (`/IMU`) for the
     /// M20, whose IMU is the vendor stack's and published with no namespace. From the robot
     /// model's params file.
@@ -152,8 +132,9 @@ impl Parameters {
         let imu_topic = text(
             "imu_topic",
             "livox/imu",
-            "sensor_msgs/Imu topic of that IMU, read for the yaw rate; relative names resolve \
-             under /<robot_id>. From the robot model's params file (g23: livox/imu, m20: /IMU)",
+            "sensor_msgs/Imu topic of that IMU, read for the yaw rate and to carry the pose to now; \
+             relative names resolve under /<robot_id>. From the robot model's params \
+             file (g23: livox/imu, m20: /IMU)",
         )?;
         let publish_rate = number(
             "publish_rate",
@@ -171,8 +152,8 @@ impl Parameters {
             DEFAULT_MAX_EXTRAPOLATION_S,
             "seconds past its stamp the LIO pose may be carried forward with the IMU; 0 = off",
         )?;
-        let extrapolation =
-            extrapolation_from_seconds(max_extrapolation.get()).unwrap_or_else(|| {
+        let extrapolation = duration_from_seconds(max_extrapolation.get(), MAX_EXTRAPOLATION)
+            .unwrap_or_else(|| {
                 log_error!(
                     node.logger(),
                     "[Parameters] max_extrapolation must be a finite, non-negative number of \
@@ -182,15 +163,16 @@ impl Parameters {
                 Duration::ZERO
             });
 
-        let tolerance = tolerance_from_seconds(transform_tolerance.get()).unwrap_or_else(|| {
-            log_error!(
-                node.logger(),
-                "[Parameters] transform_tolerance must be a finite, non-negative number of \
-                 seconds, got {}; stamping TF at `now` instead",
-                transform_tolerance.get(),
-            );
-            Duration::ZERO
-        });
+        let tolerance = duration_from_seconds(transform_tolerance.get(), MAX_PERIOD)
+            .unwrap_or_else(|| {
+                log_error!(
+                    node.logger(),
+                    "[Parameters] transform_tolerance must be a finite, non-negative number of \
+                     seconds, got {}; stamping TF at `now` instead",
+                    transform_tolerance.get(),
+                );
+                Duration::ZERO
+            });
 
         let config = Config {
             frames: Frames {
@@ -280,30 +262,36 @@ mod tests {
     #[test]
     fn a_tolerance_becomes_its_duration() {
         assert_eq!(
-            tolerance_from_seconds(0.1),
+            duration_from_seconds(0.1, MAX_PERIOD),
             Some(Duration::from_millis(100))
         );
-        assert_eq!(tolerance_from_seconds(0.0), Some(Duration::ZERO));
-        assert_eq!(tolerance_from_seconds(1e12), Some(MAX_PERIOD));
+        assert_eq!(duration_from_seconds(0.0, MAX_PERIOD), Some(Duration::ZERO));
+        assert_eq!(duration_from_seconds(1e12, MAX_PERIOD), Some(MAX_PERIOD));
     }
 
     #[test]
     fn an_extrapolation_is_clamped_and_an_unusable_one_reported() {
         assert_eq!(
-            extrapolation_from_seconds(0.35),
+            duration_from_seconds(0.35, MAX_EXTRAPOLATION),
             Some(Duration::from_millis(350))
         );
-        assert_eq!(extrapolation_from_seconds(0.0), Some(Duration::ZERO));
-        assert_eq!(extrapolation_from_seconds(10.0), Some(MAX_EXTRAPOLATION));
-        assert_eq!(extrapolation_from_seconds(-0.1), None);
-        assert_eq!(extrapolation_from_seconds(f64::NAN), None);
+        assert_eq!(
+            duration_from_seconds(0.0, MAX_EXTRAPOLATION),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            duration_from_seconds(10.0, MAX_EXTRAPOLATION),
+            Some(MAX_EXTRAPOLATION)
+        );
+        assert_eq!(duration_from_seconds(-0.1, MAX_EXTRAPOLATION), None);
+        assert_eq!(duration_from_seconds(f64::NAN, MAX_EXTRAPOLATION), None);
     }
 
     #[test]
     fn an_unusable_tolerance_is_reported_rather_than_panicking() {
-        assert_eq!(tolerance_from_seconds(-0.1), None);
-        assert_eq!(tolerance_from_seconds(f64::NAN), None);
-        assert_eq!(tolerance_from_seconds(f64::INFINITY), None);
-        assert_eq!(tolerance_from_seconds(f64::NEG_INFINITY), None);
+        assert_eq!(duration_from_seconds(-0.1, MAX_PERIOD), None);
+        assert_eq!(duration_from_seconds(f64::NAN, MAX_PERIOD), None);
+        assert_eq!(duration_from_seconds(f64::INFINITY, MAX_PERIOD), None);
+        assert_eq!(duration_from_seconds(f64::NEG_INFINITY, MAX_PERIOD), None);
     }
 }

@@ -56,45 +56,23 @@ impl ImuHistory {
     /// no sample at all there are no pieces, i.e. no rotation.
     fn pieces(&self, from: i64, to: i64) -> Vec<(f64, [f64; 3])> {
         let mut out = Vec::new();
-        if to <= from || self.samples.is_empty() {
-            return out;
-        }
         // The last sample at or before `from`, else the first: it holds from `from`
-        let start = self.samples.partition_point(|&(t, _)| t <= from);
-        let mut index = start.saturating_sub(1);
+        let first = self
+            .samples
+            .partition_point(|&(t, _)| t <= from)
+            .saturating_sub(1);
         let mut t = from;
-        while t < to {
-            let rate = self.samples[index].1;
-            let next = self.samples.get(index + 1).map_or(to, |&(s, _)| s.min(to));
-            if next > t {
-                out.push(((next - t) as f64 * 1e-9, rate));
-                t = next;
-            }
-            index += 1;
-            if index >= self.samples.len() {
-                if t < to {
-                    out.push(((to - t) as f64 * 1e-9, rate));
-                }
+        for (i, &(_, rate)) in self.samples.iter().enumerate().skip(first) {
+            if t >= to {
                 break;
+            }
+            let end = self.samples.get(i + 1).map_or(to, |&(s, _)| s.min(to));
+            if end > t {
+                out.push(((end - t) as f64 * 1e-9, rate));
+                t = end;
             }
         }
         out
-    }
-}
-
-/// `exp` of a rotation vector (axis times angle, radians).
-fn rotation_from_vector(v: [f64; 3]) -> Quaternion {
-    let angle = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if angle < 1e-12 {
-        return Quaternion::default();
-    }
-    let (sin, cos) = (angle / 2.0).sin_cos();
-    let k = sin / angle;
-    Quaternion {
-        x: v[0] * k,
-        y: v[1] * k,
-        z: v[2] * k,
-        w: cos,
     }
 }
 
@@ -119,13 +97,12 @@ pub fn extrapolate(
     let mut step = |dt: f64, rate: [f64; 3]| {
         // Midpoint attitude for the translation: a turn while walking traces its arc, not the
         // tangent at the start of each piece
-        let half =
-            rotation_from_vector([rate[0] * dt / 2.0, rate[1] * dt / 2.0, rate[2] * dt / 2.0]);
+        let half = Quaternion::from_rotation_vector(rate.map(|r| r * dt / 2.0));
         let v = out.rotation.multiply(half).rotate(velocity);
         for (p, vi) in out.translation.iter_mut().zip(v) {
             *p += vi * dt;
         }
-        let full = rotation_from_vector([rate[0] * dt, rate[1] * dt, rate[2] * dt]);
+        let full = Quaternion::from_rotation_vector(rate.map(|r| r * dt));
         out.rotation = out.rotation.multiply(full);
     };
     let pieces = imu.pieces(pose_nsec, end);
@@ -136,13 +113,7 @@ pub fn extrapolate(
         step(dt, rate);
     }
     // Renormalised: many small products drift off unit norm, and check_rigid's tolerance is tight
-    let n = out.rotation.norm();
-    out.rotation = Quaternion {
-        x: out.rotation.x / n,
-        y: out.rotation.y / n,
-        z: out.rotation.z / n,
-        w: out.rotation.w / n,
-    };
+    out.rotation = out.rotation.normalized();
     out
 }
 

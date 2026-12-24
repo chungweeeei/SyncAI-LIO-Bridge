@@ -5,6 +5,8 @@
 //! at the boundary, so everything here (and in `tf.rs` / `bridge.rs`, which build on it) is
 //! unit-tested without a ROS environment or the robot.
 
+use std::fmt;
+
 /// How far a quaternion's norm may stray from 1 before a transform stops counting as rigid. Same
 /// tolerance tf2's `assertQuaternionValid` uses.
 const QUATERNION_NORM_TOLERANCE: f64 = 1e-6;
@@ -18,6 +20,17 @@ pub enum NotRigid {
     /// `geometry_msgs/Quaternion` carries, which is the common way this fires.
     NotUnitQuaternion,
 }
+
+impl fmt::Display for NotRigid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NonFinite => "translation or rotation contains NaN/inf",
+            Self::NotUnitQuaternion => "rotation is not a unit quaternion",
+        })
+    }
+}
+
+impl std::error::Error for NotRigid {}
 
 /// A quaternion in the x/y/z/w order `geometry_msgs/Quaternion` uses.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,6 +62,23 @@ impl Quaternion {
             x: 0.0,
             y: 0.0,
             z: sin,
+            w: cos,
+        }
+    }
+
+    /// `exp` of a rotation vector (axis times angle, radians).
+    #[must_use]
+    pub fn from_rotation_vector(v: [f64; 3]) -> Self {
+        let angle = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if angle < 1e-12 {
+            return Self::default();
+        }
+        let (sin, cos) = (angle / 2.0).sin_cos();
+        let k = sin / angle;
+        Self {
+            x: v[0] * k,
+            y: v[1] * k,
+            z: v[2] * k,
             w: cos,
         }
     }
@@ -92,6 +122,18 @@ impl Quaternion {
     #[must_use]
     pub fn norm(self) -> f64 {
         (self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w).sqrt()
+    }
+
+    /// Back to unit norm, which a long chain of products drifts off.
+    #[must_use]
+    pub fn normalized(self) -> Self {
+        let n = self.norm();
+        Self {
+            x: self.x / n,
+            y: self.y / n,
+            z: self.z / n,
+            w: self.w / n,
+        }
     }
 
     #[must_use]

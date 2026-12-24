@@ -2,6 +2,7 @@ mod bridge;
 mod convert;
 mod extrapolate;
 mod geometry;
+mod low_rate;
 mod parameters;
 mod state;
 mod subscribers;
@@ -34,13 +35,13 @@ use subscribers::Subscriptions;
 /// odom                nav_msgs/Odometry republished for the twist consumers (controller_server,
 ///                     task_runner, robot_state); linear velocity from LIO (body frame),
 ///                     angular.z from that IMU's gyro (`imu_topic`) — a deliberate choice, not
-///                     a fallback
+///                     a fallback. Thinned to 20 Hz on odom_low_rate (`low_rate.rs`)
 /// map -> odom         AMCL-style correction using the localizer's map -> lio_odom TF:
 ///                     map -> odom = P2D(map -> base) · inv(P2D(odom -> base))
 /// ```
 ///
 /// Everything is projected to 2D (x, y, yaw; z / roll / pitch zeroed) before broadcasting so the
-/// planar nav stack never sees a tilted frame. All three outputs are produced by one timer at
+/// planar nav stack never sees a tilted frame. Every output is produced by one timer at
 /// `publish_rate`, independent of the ~10 Hz at which LIO actually updates — each tick carries the
 /// latest LIO pose from its stamp to `now` with the IMU (`extrapolate.rs`, `max_extrapolation`).
 ///

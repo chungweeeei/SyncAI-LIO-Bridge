@@ -48,31 +48,23 @@ pub enum InvalidTransform {
     SelfParent,
     /// Either frame name is empty.
     EmptyFrameId,
-    /// A NaN or an infinity somewhere in the translation or the rotation.
-    NonFinite,
-    /// The rotation is not a unit quaternion — including the all-zero one a default-constructed
-    /// `geometry_msgs/Quaternion` carries, which is the common way this fires.
-    NotUnitQuaternion,
+    /// Not a finite transform with a unit rotation.
+    NotRigid(NotRigid),
 }
 
 impl From<NotRigid> for InvalidTransform {
     fn from(reason: NotRigid) -> Self {
-        match reason {
-            NotRigid::NonFinite => Self::NonFinite,
-            NotRigid::NotUnitQuaternion => Self::NotUnitQuaternion,
-        }
+        Self::NotRigid(reason)
     }
 }
 
 impl fmt::Display for InvalidTransform {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = match self {
-            Self::SelfParent => "frame_id equals child_frame_id",
-            Self::EmptyFrameId => "frame_id or child_frame_id is empty",
-            Self::NonFinite => "translation or rotation contains NaN/inf",
-            Self::NotUnitQuaternion => "rotation is not a unit quaternion",
-        };
-        f.write_str(text)
+        match self {
+            Self::SelfParent => f.write_str("frame_id equals child_frame_id"),
+            Self::EmptyFrameId => f.write_str("frame_id or child_frame_id is empty"),
+            Self::NotRigid(reason) => reason.fmt(f),
+        }
     }
 }
 
@@ -422,7 +414,7 @@ mod tests {
         };
         assert_eq!(
             buffer.insert("map", "base_link", zero_quaternion),
-            Err(InvalidTransform::NotUnitQuaternion)
+            Err(NotRigid::NotUnitQuaternion.into())
         );
         assert_eq!(
             buffer.insert("map", "map", transform([0.0, 0.0, 0.0], 0.0)),
@@ -434,7 +426,7 @@ mod tests {
         );
         assert_eq!(
             buffer.insert("map", "base_link", transform([f64::NAN, 0.0, 0.0], 0.0)),
-            Err(InvalidTransform::NonFinite)
+            Err(NotRigid::NonFinite.into())
         );
 
         // The good transform from the top is still the one that answers

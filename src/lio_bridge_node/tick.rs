@@ -46,20 +46,24 @@ pub enum Tick {
     /// The `base -> lidar` mount extrinsic is not in TF. Nothing to publish, not even the odom
     /// chain: every output is computed through it.
     WaitingForExtrinsic(LookupError),
-    /// The odom chain, which needs only LIO and the extrinsic, and the map correction when the
-    /// localizer's transform is there. The first never waits for the second, as AMCL's
-    /// `odom -> base_link` exists before an initial pose: the robot can be driven, and the
-    /// odom-frame local costmap works, with no map.
-    Odom {
-        /// `odom -> base`, planar.
-        odom_base: Pose2D,
-        /// Body-frame linear velocity (x, y).
-        linear: [f64; 2],
-        /// `None` until an IMU sample has arrived.
-        yaw_rate: Option<f64>,
-        /// `map -> odom`, or why `map -> <lio odom frame>` could not be looked up.
-        map_odom: Result<Pose2D, LookupError>,
-    },
+    /// Something to publish.
+    Odom(OdomTick),
+}
+
+/// The odom chain, which needs only LIO and the extrinsic, and the map correction when the
+/// localizer's transform is there. The first never waits for the second, as AMCL's
+/// `odom -> base_link` exists before an initial pose: the robot can be driven, and the odom-frame
+/// local costmap works, with no map.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OdomTick {
+    /// `odom -> base`, planar.
+    pub odom_base: Pose2D,
+    /// Body-frame linear velocity (x, y).
+    pub linear: [f64; 2],
+    /// `None` until an IMU sample has arrived.
+    pub yaw_rate: Option<f64>,
+    /// `map -> odom`, or why `map -> <lio odom frame>` could not be looked up.
+    pub map_odom: Result<Pose2D, LookupError>,
 }
 
 /// The latest LIO and IMU samples, the TF tree and the cached mount extrinsic.
@@ -107,23 +111,12 @@ impl BridgeState {
         if !velocity.iter().all(|v| v.is_finite()) {
             return Err(NotRigid::NonFinite);
         }
-        match &mut self.lio {
-            Some(sample) => {
-                // Reuses the allocation: the frame is the same on every message but the first
-                frame_id.clone_into(&mut sample.odom_frame);
-                sample.pose = pose;
-                sample.stamp_nsec = stamp_nsec;
-                sample.velocity = velocity;
-            }
-            None => {
-                self.lio = Some(LioSample {
-                    odom_frame: frame_id.to_owned(),
-                    pose,
-                    stamp_nsec,
-                    velocity,
-                });
-            }
-        }
+        self.lio = Some(LioSample {
+            odom_frame: frame_id.to_owned(),
+            pose,
+            stamp_nsec,
+            velocity,
+        });
         Ok(())
     }
 
@@ -174,12 +167,12 @@ impl BridgeState {
             .lookup(&self.frames.map, &lio.odom_frame)
             .map(|map_lio_odom| bridge::map_to_odom(map_lio_odom, chain));
 
-        Tick::Odom {
+        Tick::Odom(OdomTick {
             odom_base: chain.odom_base,
             linear: [lio.velocity[0], lio.velocity[1]],
             yaw_rate: self.imu.newest().map(|gyro| gyro[2]),
             map_odom,
-        }
+        })
     }
 }
 
@@ -236,26 +229,9 @@ mod tests {
             .unwrap();
     }
 
-    struct Odom {
-        odom_base: Pose2D,
-        linear: [f64; 2],
-        yaw_rate: Option<f64>,
-        map_odom: Result<Pose2D, LookupError>,
-    }
-
-    fn odom(tick: Tick) -> Odom {
+    fn odom(tick: Tick) -> OdomTick {
         match tick {
-            Tick::Odom {
-                odom_base,
-                linear,
-                yaw_rate,
-                map_odom,
-            } => Odom {
-                odom_base,
-                linear,
-                yaw_rate,
-                map_odom,
-            },
+            Tick::Odom(odom) => odom,
             other => panic!("expected an odom tick, got {other:?}"),
         }
     }
@@ -476,7 +452,7 @@ mod tests {
         nan.translation[1] = f64::NAN;
         assert_eq!(
             state.accept_transform("map", LIO_ODOM, nan),
-            Err(InvalidTransform::NonFinite)
+            Err(NotRigid::NonFinite.into())
         );
         assert_eq!(
             state.accept_transform("map", "map", at(0.0, 0.0, 0.0)),
