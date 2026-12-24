@@ -45,14 +45,20 @@ DEFAULT_ROBOT_MODEL = "g23"
 # What a model's file must set; a missing key would silently be the G23's.
 MODEL_KEYS = ("lidar_frame", "imu_topic")
 
+# The [sensor.lidar] source values that are a robot model's own lidar: its params are the model's
+# file, so there is no <source>.yaml over it. bringup.launch.py checks the value against the model.
+OWN_LIDARS = ("mid360", "mid360s", "robosense")
+
 logger = launch_logging.get_logger("lio_bridge.launch")
 
 
-def read_system(config_path: str) -> tuple[str, str]:
-    """[system] robot_id and robot_model of the INI, each with its own fallback.
+def read_system(config_path: str) -> tuple[str, str, str]:
+    """robot_id, robot_model and lidar source of the INI, each with its own fallback.
 
     robot_id falls back to FALLBACK_ROBOT_ID and robot_model to `g23`, when the
-    key or the whole file is missing.
+    key or the whole file is missing. The [sensor.lidar] source is "" for the
+    model's own lidar (OWN_LIDARS); anything else names
+    params/models/<model>/<source>.yaml, laid over the model's file.
     """
     config = configparser.ConfigParser()
     found = bool(config.read(config_path))
@@ -78,21 +84,11 @@ def read_system(config_path: str) -> tuple[str, str]:
         )
         model = DEFAULT_ROBOT_MODEL
 
-    return robot_id, model
-
-
-# The [sensor.lidar] source values that are a robot model's own lidar: its params are the model's
-# file, so there is no <source>.yaml over it. bringup.launch.py checks the value against the model.
-OWN_LIDARS = ("mid360", "mid360s", "robosense")
-
-
-def read_lidar_source(config_path: str) -> str:
-    """[sensor.lidar] source: empty is the model's own lidar (OWN_LIDARS), anything else
-    names params/models/<model>/<source>.yaml, laid over the model's file."""
-    config = configparser.ConfigParser()
-    config.read(config_path)
     source = config.get("sensor.lidar", "source", fallback="").strip().lower()
-    return "" if source in OWN_LIDARS else source
+    if source in OWN_LIDARS:
+        source = ""
+
+    return robot_id, model, source
 
 
 def read_params(path: str, what: str) -> dict:
@@ -144,8 +140,8 @@ def model_params(model: str, source: str) -> tuple[list, dict]:
 
 def launch_setup(context, *args, **kwargs):
     config_path = LaunchConfiguration("system_config").perform(context)
-    robot_id, robot_model = read_system(config_path)
-    model_files, model = model_params(robot_model, read_lidar_source(config_path))
+    robot_id, robot_model, lidar_source = read_system(config_path)
+    model_files, model = model_params(robot_model, lidar_source)
 
     use_sim_time = LaunchConfiguration("use_sim_time").perform(context) == "true"
 

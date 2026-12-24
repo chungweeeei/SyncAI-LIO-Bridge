@@ -2,11 +2,9 @@
 //!
 //! `pointlio/lio_odom` is relative so it inherits the `<robot_id>` namespace, like every other
 //! topic in the stack, and so is the G23's IMU topic (`livox/imu`). The IMU topic is the
-//! `imu_topic` parameter since 2026-11 because the M20's is not ours: the vendor stack publishes
-//! its body IMU on an absolute `/IMU`, with no namespace, and a name hard-coded here left the
-//! odom topic's yaw rate at zero on that robot with nothing said.
-//! `/tf` and `/tf_static` are absolute because TF is global
-//! in ROS 2 — which is why the launch file prefixes the FRAME names (`<robot_id>/base_link`)
+//! `imu_topic` parameter because the M20's is not ours: the vendor stack publishes its body IMU on
+//! an absolute `/IMU`, with no namespace.
+//! `/tf` and `/tf_static` are absolute because TF is global in ROS 2 — which is why the launch file prefixes the FRAME names (`<robot_id>/base_link`)
 //! instead: frames are how this stack separates robots that share one `/tf`.
 //!
 //! The QoS of each one mirrors its publisher. Getting one wrong is silent — a reliable subscriber
